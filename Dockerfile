@@ -83,7 +83,7 @@ RUN pip uninstall -y pip wheel && \
     find /opt/venv -type d -name "__pycache__" -prune -exec rm -rf {} + && \
     find "${SITE_DIR}/numpy" -type d -name "tests" -prune -exec rm -rf {} + 2>/dev/null || true && \
     find /opt/venv -type f \( -name "*.pyc" -o -name "*.pyo" -o -name "*.pyi" -o -name "*.a" -o -name "*.h" \) -delete && \
-    python -c "import importlib.util, onnx, onnxruntime, numpy, soundfile, soxr, fastapi, uvicorn, websockets, tokenizers, huggingface_hub; assert importlib.util.find_spec('genie_tts.Server') is not None"
+    python -c "import importlib.util, os, onnx, onnxruntime, numpy, soundfile, soxr, fastapi, uvicorn, websockets, tokenizers, huggingface_hub; spec = importlib.util.find_spec('genie_tts'); assert spec and os.path.isfile(os.path.join(spec.submodule_search_locations[0], 'Server.py'))"
 
 # =============================================================================
 # Stage 2: Minimal CPU Runtime Image (Low-Memory Resident Server Defaults)
