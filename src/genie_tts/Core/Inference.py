@@ -145,21 +145,26 @@ class GENIE:
 
         # Keep y, y_emb, and all 48 KV-cache OrtValues directly in C++ memory across steps.
         ov_vals = [first_outputs[0], first_outputs[1], *first_outputs[2:]]
+        del first_outputs
 
         stopped = False
         idx = 0
         for idx in range(0, MAX_T2S_STEPS):
             if self.stop_event.is_set():
+                ov_vals.clear()
                 return None, False, idx, False
             input_feed = dict(zip(stage_in_names, ov_vals))
             outputs = stage_decoder.run_with_ort_values(stage_out_names, input_feed)
             stop_flag = _is_stop_triggered(outputs[2].numpy())
             ov_vals = [outputs[0], outputs[1], *outputs[3:]]
+            del outputs, input_feed
             if stop_flag:
                 stopped = True
                 break
 
-        return ov_vals[0].numpy(), stopped, idx, False
+        result_y = ov_vals[0].numpy()
+        ov_vals.clear()
+        return result_y, stopped, idx, False
 
     def t2s_cpu(
             self,

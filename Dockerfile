@@ -3,16 +3,19 @@
 ARG PYTHON_VERSION=3.12
 
 # =============================================================================
-# Stage 1: Builder (compiles C extensions such as jieba_fast into /opt/venv)
+# Stage 1: Builder (installs slim server deps + selected G2P language packs)
 # =============================================================================
 FROM python:${PYTHON_VERSION}-slim-bookworm AS builder
 
 ARG APT_MIRROR=""
 ARG PIP_INDEX_URL=""
 ARG INSTALL_TORCH=false
+# Language packs to install: "all" (zh,en,ja,ko) or comma-separated subset e.g. "zh,en"
+ARG GENIE_LANGS=all
 
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1
 
 # Optional APT mirror replacement (supports Debian Bookworm DEB822 & legacy sources.list)
 RUN if [ -n "${APT_MIRROR}" ]; then \
@@ -30,36 +33,65 @@ WORKDIR /build
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Install Python dependencies first for better Docker layer caching
-COPY requirements.txt ./
-RUN if [ -n "${PIP_INDEX_URL}" ]; then \
+# Install lean headless server dependencies (excludes sounddevice/PortAudio, hf_xet, watchfiles)
+# plus only the requested G2P language packs (GENIE_LANGS=all or subset like zh,en)
+RUN set -eux; \
+    if [ -n "${PIP_INDEX_URL}" ]; then \
         export PIP_INDEX_URL="${PIP_INDEX_URL}"; \
-    fi && \
-    pip install --upgrade pip setuptools wheel && \
-    pip install -r requirements.txt && \
+    fi; \
+    pip install --no-compile --upgrade pip setuptools wheel; \
+    CORE_PKGS="onnx onnxruntime==1.22.1 tokenizers numpy soundfile soxr pyyaml pydantic huggingface_hub fastapi python-multipart uvicorn websockets httptools"; \
+    LANGS=",$(echo "${GENIE_LANGS}" | tr '[:upper:]' '[:lower:]' | tr -d ' '),"; \
+    EXTRA_PKGS=""; \
+    case "${LANGS}" in *,all,*|*,zh,*|*,chinese,*) EXTRA_PKGS="${EXTRA_PKGS} pypinyin g2pM jieba_fast" ;; esac; \
+    case "${LANGS}" in *,all,*|*,en,*|*,english,*) EXTRA_PKGS="${EXTRA_PKGS} nltk" ;; esac; \
+    case "${LANGS}" in *,all,*|*,ja,*|*,jp,*|*,japanese,*) EXTRA_PKGS="${EXTRA_PKGS} pyopenjtalk-plus" ;; esac; \
+    case "${LANGS}" in *,all,*|*,ko,*|*,kr,*|*,korean,*) EXTRA_PKGS="${EXTRA_PKGS} jamo ko_pron g2pk2 python-mecab-ko nltk" ;; esac; \
+    pip install --no-compile ${CORE_PKGS} ${EXTRA_PKGS}; \
     if [ "${INSTALL_TORCH}" = "true" ]; then \
         if [ -n "${PIP_INDEX_URL}" ]; then \
-            pip install torch; \
+            pip install --no-compile torch; \
         else \
-            pip install torch --index-url https://download.pytorch.org/whl/cpu; \
+            pip install --no-compile torch --index-url https://download.pytorch.org/whl/cpu; \
         fi; \
     fi
 
 # Install genie-tts package itself
 COPY pyproject.toml LICENSE README.md ./
 COPY src/ ./src/
-RUN pip install --no-deps .
+RUN pip install --no-deps --no-compile .
 
-# Best-effort pre-download of NLTK cmudict used by g2pk2 (Korean G2P)
+# Best-effort pre-download of NLTK cmudict only when Korean G2P (g2pk2) is enabled
 RUN mkdir -p /opt/nltk_data && \
-    python -c "import nltk; nltk.download('cmudict', download_dir='/opt/nltk_data', quiet=True)" || true
+    LANGS=",$(echo "${GENIE_LANGS}" | tr '[:upper:]' '[:lower:]' | tr -d ' '),"; \
+    case "${LANGS}" in \
+        *,all,*|*,ko,*|*,kr,*|*,korean,*) \
+            python -c "import nltk; nltk.download('cmudict', download_dir='/opt/nltk_data', quiet=True)" || true ;; \
+    esac
+
+# Strip build-only tools, test fixtures (~11MB onnx/backend/test), static libs, headers, and bytecode
+RUN pip uninstall -y pip wheel && \
+    SITE_DIR="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" && \
+    rm -rf \
+        "${SITE_DIR}/onnx/backend/test" \
+        "${SITE_DIR}/onnx/test" \
+        "${SITE_DIR}/numpy/f2py" \
+        "${SITE_DIR}/numpy/doc" \
+        "${SITE_DIR}/numpy/_core/include" \
+        "${SITE_DIR}/numpy/_core/lib" \
+        "${SITE_DIR}/nltk/test" && \
+    find /opt/venv -type d -name "__pycache__" -prune -exec rm -rf {} + && \
+    find "${SITE_DIR}/numpy" -type d -name "tests" -prune -exec rm -rf {} + 2>/dev/null || true && \
+    find /opt/venv -type f \( -name "*.pyc" -o -name "*.pyo" -o -name "*.pyi" -o -name "*.a" -o -name "*.h" \) -delete && \
+    python -c "import importlib.util, onnx, onnxruntime, numpy, soundfile, soxr, fastapi, uvicorn, websockets, tokenizers, huggingface_hub; assert importlib.util.find_spec('genie_tts.Server') is not None"
 
 # =============================================================================
-# Stage 2: Minimal CPU Runtime Image
+# Stage 2: Minimal CPU Runtime Image (Low-Memory Resident Server Defaults)
 # =============================================================================
 FROM python:${PYTHON_VERSION}-slim-bookworm AS runtime
 
 ARG APT_MIRROR=""
+ARG DEFAULT_DOWNLOAD_ROBERTA=1
 
 RUN if [ -n "${APT_MIRROR}" ]; then \
         [ -f /etc/apt/sources.list.d/debian.sources ] && \
@@ -72,7 +104,7 @@ RUN if [ -n "${APT_MIRROR}" ]; then \
         libsndfile1 \
         libgomp1 \
         ca-certificates && \
-    rm -rf /var/lib/apt/lists/*
+    rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /opt/nltk_data /opt/nltk_data
@@ -80,6 +112,7 @@ COPY --from=builder /opt/nltk_data /opt/nltk_data
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    MALLOC_ARENA_MAX=2 \
     NLTK_DATA=/opt/nltk_data \
     GENIE_HOST=0.0.0.0 \
     GENIE_PORT=8000 \
@@ -88,12 +121,18 @@ ENV PATH="/opt/venv/bin:$PATH" \
     GENIE_CHARACTER_MODELS_DIR=/app/CharacterModels \
     GENIE_REFERENCE_AUDIOS_DIR=/app/ReferenceAudios \
     GENIE_AUTO_DOWNLOAD=1 \
-    GENIE_DOWNLOAD_ROBERTA=1 \
+    GENIE_DOWNLOAD_ROBERTA=${DEFAULT_DOWNLOAD_ROBERTA} \
+    GENIE_ROBERTA_VARIANT=fp16 \
+    GENIE_ROBERTA_PRECISION=int8 \
     GENIE_NO_SYMLINKS=1 \
     HF_HOME=/app/hf_cache \
     HF_HUB_DISABLE_SYMLINKS_WARNING=1 \
-    Max_Cached_Character_Models=3 \
-    Max_Cached_Reference_Audio=10
+    GENIE_MEMORY_PROFILE=low \
+    GENIE_ORT_ALLOW_SPINNING=0 \
+    GENIE_RELEASE_AUX_MODELS=1 \
+    GENIE_IDLE_UNLOAD_SECONDS=300 \
+    Max_Cached_Character_Models=1 \
+    Max_Cached_Reference_Audio=4
 
 WORKDIR /app
 

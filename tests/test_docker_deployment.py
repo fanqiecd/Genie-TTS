@@ -46,6 +46,10 @@ class TestDockerDeploymentArtifacts:
         assert "HEALTHCHECK" in dockerfile
         assert "/health" in dockerfile
         assert 'ENTRYPOINT ["python", "-m", "genie_tts.Server"]' in dockerfile
+        assert "MALLOC_ARENA_MAX=2" in dockerfile
+        assert "GENIE_MEMORY_PROFILE=low" in dockerfile
+        assert "ARG GENIE_LANGS=all" in dockerfile
+        assert "onnx/backend/test" in dockerfile
 
     def test_docker_compose_yaml_valid_and_safe(self):
         compose = yaml.safe_load((REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
@@ -58,10 +62,18 @@ class TestDockerDeploymentArtifacts:
         assert env["GENIE_CHARACTER_MODELS_DIR"] == "/app/CharacterModels"
         assert env["HF_ENDPOINT"] != ""
         assert "OMP_NUM_THREADS" not in env  # Avoid empty string warning in libgomp
+        assert "MALLOC_ARENA_MAX" in env
+        assert "GENIE_MEMORY_PROFILE" in env
         vols = svc["volumes"]
         for mount in ["/app/GenieData", "/app/CharacterModels", "/app/ReferenceAudios", "/app/Output", "/app/hf_cache"]:
             assert any(v.endswith(f":{mount}") for v in vols)
         assert "healthcheck" in svc
+
+        lite = yaml.safe_load((REPO_ROOT / "docker-compose.lite.yml").read_text(encoding="utf-8"))
+        lite_svc = lite["services"]["genie-tts"]
+        assert ":slim" in lite_svc["image"]
+        assert lite_svc["environment"]["GENIE_MEMORY_PROFILE"] == "low"
+        assert lite_svc["environment"]["MALLOC_ARENA_MAX"] == "2"
 
     def test_dockerignore_and_env_example_exist(self):
         dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
@@ -70,6 +82,8 @@ class TestDockerDeploymentArtifacts:
         env_example = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
         assert "HF_ENDPOINT=https://hf-mirror.com" in env_example
         assert "GENIE_DOWNLOAD_ROBERTA=1" in env_example
+        assert "GENIE_MEMORY_PROFILE=low" in env_example
+        assert "GENIE_IDLE_UNLOAD_SECONDS=300" in env_example
 
     def test_github_docker_publish_workflow_valid(self):
         wf_path = REPO_ROOT / ".github" / "workflows" / "docker-publish.yml"
@@ -80,6 +94,10 @@ class TestDockerDeploymentArtifacts:
         assert job["permissions"]["packages"] == "write"
         build_step = next(s for s in job["steps"] if "docker/build-push-action" in s.get("uses", ""))
         assert "linux/amd64,linux/arm64" in build_step["with"]["platforms"]
+        slim_job = wf["jobs"]["build-and-push-slim"]
+        assert slim_job["permissions"]["packages"] == "write"
+        slim_build = next(s for s in slim_job["steps"] if "docker/build-push-action" in s.get("uses", ""))
+        assert "GENIE_LANGS=zh,en" in slim_build["with"]["build-args"]
 
 
 class TestDockerServerAndDownloadHooks:

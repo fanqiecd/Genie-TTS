@@ -12,6 +12,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from ..Core.ModelOptimizer import is_low_memory_mode, trim_process_memory
 from .AudioCodec import FORMAT_MIME_TYPES
 from .SynthesisEngine import SynthesisEngine, split_text_sentences
 
@@ -87,10 +88,21 @@ class TaskManager:
         engine: SynthesisEngine,
         max_tasks: Optional[int] = None,
         ttl_seconds: Optional[int] = None,
+        max_memory_bytes: Optional[int] = None,
     ) -> None:
         self._engine = engine
-        self._max_tasks = max_tasks or int(os.getenv("GENIE_MAX_TASKS", "100"))
-        self._ttl_seconds = ttl_seconds or int(os.getenv("GENIE_TASK_TTL_SECONDS", "3600"))
+        low_mem = is_low_memory_mode()
+        self._max_tasks = max_tasks or int(os.getenv("GENIE_MAX_TASKS", "20" if low_mem else "100"))
+        self._ttl_seconds = ttl_seconds or int(os.getenv("GENIE_TASK_TTL_SECONDS", "900" if low_mem else "3600"))
+        if max_memory_bytes is not None:
+            self._max_memory_bytes = max(1024 * 1024, int(max_memory_bytes))
+        else:
+            default_mb = "64" if low_mem else "256"
+            try:
+                mb = max(1, int(os.getenv("GENIE_TASK_MAX_MEMORY_MB", default_mb)))
+            except ValueError:
+                mb = int(default_mb)
+            self._max_memory_bytes = mb * 1024 * 1024
         self._lock = threading.RLock()
         self._tasks: "OrderedDict[str, SynthesisTask]" = OrderedDict()
         self._queue: "queue.Queue[str]" = queue.Queue()
@@ -106,17 +118,28 @@ class TaskManager:
                 )
                 self._worker.start()
 
-    def _evict_expired_locked(self) -> None:
+    def _total_audio_bytes_locked(self) -> int:
+        return sum(len(t.audio_bytes) for t in self._tasks.values() if t.audio_bytes is not None)
+
+    def stored_audio_bytes(self) -> int:
+        with self._lock:
+            return self._total_audio_bytes_locked()
+
+    def _evict_expired_locked(self, protect_task_id: Optional[str] = None) -> int:
+        freed_bytes = 0
         now = time.time()
         expired = [
             tid
             for tid, task in self._tasks.items()
-            if task.status in {"completed", "failed", "cancelled"}
+            if tid != protect_task_id
+            and task.status in {"completed", "failed", "cancelled"}
             and task.completed_at is not None
             and (now - task.completed_at) > self._ttl_seconds
         ]
         for tid in expired:
-            self._tasks.pop(tid, None)
+            removed = self._tasks.pop(tid, None)
+            if removed is not None and removed.audio_bytes is not None:
+                freed_bytes += len(removed.audio_bytes)
 
         while len(self._tasks) > self._max_tasks:
             # Prefer evicting oldest finished task
@@ -124,13 +147,50 @@ class TaskManager:
                 (
                     tid
                     for tid, task in self._tasks.items()
-                    if task.status in {"completed", "failed", "cancelled"}
+                    if tid != protect_task_id and task.status in {"completed", "failed", "cancelled"}
                 ),
                 None,
             )
             if evict_id is None:
                 break
-            self._tasks.pop(evict_id, None)
+            removed = self._tasks.pop(evict_id, None)
+            if removed is not None and removed.audio_bytes is not None:
+                freed_bytes += len(removed.audio_bytes)
+
+        # Enforce total audio memory ceiling across completed tasks
+        while self._total_audio_bytes_locked() > self._max_memory_bytes:
+            evict_id = next(
+                (
+                    tid
+                    for tid, task in self._tasks.items()
+                    if tid != protect_task_id
+                    and task.status == "completed"
+                    and task.audio_bytes is not None
+                ),
+                None,
+            )
+            if evict_id is None:
+                break
+            removed = self._tasks.pop(evict_id, None)
+            if removed is not None and removed.audio_bytes is not None:
+                freed_bytes += len(removed.audio_bytes)
+
+        return freed_bytes
+
+    def trim_completed(self, *, clear_all: bool = False) -> int:
+        """Evict expired (or all finished) task audio payloads to reclaim RAM."""
+        with self._lock:
+            freed = self._evict_expired_locked()
+            if clear_all:
+                for tid in list(self._tasks.keys()):
+                    task = self._tasks[tid]
+                    if task.status in {"completed", "failed", "cancelled"}:
+                        removed = self._tasks.pop(tid, None)
+                        if removed is not None and removed.audio_bytes is not None:
+                            freed += len(removed.audio_bytes)
+        if freed > 0:
+            trim_process_memory()
+        return freed
 
     def submit(
         self,
@@ -238,6 +298,7 @@ class TaskManager:
                         task.rtf = result.rtf
                         task.completed_sentences = max(task.completed_sentences, result.sentences)
                     task.completed_at = time.time()
+                    self._evict_expired_locked(protect_task_id=task_id)
             except Exception as exc:
                 logger.error("Async TTS task %s failed: %s", task_id, exc, exc_info=True)
                 with self._lock:

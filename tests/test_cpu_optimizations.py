@@ -94,7 +94,8 @@ class TestCpuSessionTuning:
 
 class TestT2SGraphOptimizationAndZeroCopyOrtValue:
     @pytest.fixture(scope="class")
-    def t2s_fp16(self):
+    @classmethod
+    def t2s_fp16(cls):
         return _make_synthetic_fp16_array(STAGE_ONNX, seed=123, scale=0.02)
 
     def test_first_and_stage_decoder_fusion_accuracy_size_and_shared_cache(self, t2s_fp16):

@@ -10,10 +10,12 @@ sounddevice
 soxr
 pyyaml
 pydantic
-huggingface_hub[hf_xet]
+huggingface_hub
 fastapi
 python-multipart
-uvicorn[standard]
+uvicorn
+websockets
+httptools
 
 # 日文 G2P
 pyopenjtalk-plus

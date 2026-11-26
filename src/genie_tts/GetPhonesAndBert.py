@@ -117,20 +117,35 @@ def get_phones_and_bert(prompt_text: str, language: str = 'japanese') -> Tuple[n
 
     return phones_seq, text_bert
 
+def _import_g2p_func(module_rel: str, attr: str, lang_label: str, lang_code: str):
+    import importlib
+
+    try:
+        mod = importlib.import_module(module_rel, package=__package__)
+        return getattr(mod, attr)
+    except ModuleNotFoundError as exc:
+        raise ImportError(
+            f"{lang_label} G2P dependency '{exc.name}' is not installed. "
+            f"If using a slim Genie-TTS Docker image, rebuild with GENIE_LANGS including '{lang_code}' "
+            f"(or switch to the full ':latest' image)."
+        ) from exc
+
+
 def _get_phones_and_bert_pure_lang(prompt_text: str, language: str = 'japanese') -> Tuple[np.ndarray, np.ndarray]:
     """获取 phones 序列和 bert 特征，不考虑混合语言问题"""
 
     if language.lower() == 'english':
-        from .G2P.English.EnglishG2P import english_to_phones
+        english_to_phones = _import_g2p_func('.G2P.English.EnglishG2P', 'english_to_phones', 'English', 'en')
         phones = english_to_phones(prompt_text)
         text_bert = np.zeros((len(phones), BERT_FEATURE_DIM), dtype=np.float32)
     elif language.lower() == 'chinese':
-        from .G2P.Chinese.ChineseG2P import chinese_to_phones
+        chinese_to_phones = _import_g2p_func('.G2P.Chinese.ChineseG2P', 'chinese_to_phones', 'Chinese', 'zh')
         text_clean, _, phones, word2ph = chinese_to_phones(prompt_text)
         if len(phones) > 0 and text_clean and model_manager.load_roberta_model():
             # 原路径默认只存在一种固定的 RoBERTa 输入/输出布局。
             # 这里对 ONNX 输入和输出都做归一化处理，
             # 让中文韵律修复可以兼容多种导出的 RoBERTa 变体。
+            model_manager.touch_shared("roberta")
             encoded = model_manager.roberta_tokenizer.encode(text_clean)
             ort_inputs = _build_roberta_inputs(encoded, word2ph)
             outputs = model_manager.roberta_model.run(None, ort_inputs)
@@ -138,11 +153,11 @@ def _get_phones_and_bert_pure_lang(prompt_text: str, language: str = 'japanese')
         else:
             text_bert = np.zeros((len(phones), BERT_FEATURE_DIM), dtype=np.float32)
     elif language.lower() == 'korean':
-        from .G2P.Korean.KoreanG2P import korean_to_phones
+        korean_to_phones = _import_g2p_func('.G2P.Korean.KoreanG2P', 'korean_to_phones', 'Korean', 'ko')
         phones = korean_to_phones(prompt_text)
         text_bert = np.zeros((len(phones), BERT_FEATURE_DIM), dtype=np.float32)
     else:
-        from .G2P.Japanese.JapaneseG2P import japanese_to_phones
+        japanese_to_phones = _import_g2p_func('.G2P.Japanese.JapaneseG2P', 'japanese_to_phones', 'Japanese', 'ja')
         phones = japanese_to_phones(prompt_text)
         text_bert = np.zeros((len(phones), BERT_FEATURE_DIM), dtype=np.float32)
 

@@ -7,8 +7,9 @@
 import gc
 import logging
 import os
+import time
 from dataclasses import dataclass
-from typing import Optional, List, Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import onnx
@@ -18,12 +19,20 @@ from tokenizers import Tokenizer
 
 from .Core.Resources import (HUBERT_MODEL_DIR, SV_MODEL, ROBERTA_MODEL_DIR)
 from .Core.ModelOptimizer import (
+    T2S_PRECISION_INT8,
     create_cpu_session_options,
+    create_session_from_proto,
     fold_vits_weight_norm_proto,
+    get_aux_model_precision,
+    get_max_cached_character_models,
+    get_memory_profile,
     get_t2s_precision,
     inject_fp16_external_data_memmap,
     open_fp16_memmap,
+    optimize_generic_linear_int8_proto,
     optimize_t2s_decoder_proto,
+    should_use_external_initializers,
+    trim_process_memory,
 )
 from .Utils.Utils import LRUCacheDict
 
@@ -137,10 +146,11 @@ def load_session_with_fp16_conversion(
         fp16_memmap: Optional[np.ndarray] = None,
         shared_weight_cache: Optional[Dict[str, Tuple[np.ndarray, ...]]] = None,
         t2s_precision: Optional[str] = None,
+        shared_ort_values: Optional[Dict[str, onnxruntime.OrtValue]] = None,
 ) -> InferenceSession:
     """
     读取 ONNX 和 FP16 权重文件，通过 memmap 流式转换并在内存中执行 CPU 图优化/量化，
-    注入权重后直接创建 InferenceSession，不产生临时文件。
+    使用 ORT 外部初始化器零拷贝注入权重后直接创建 InferenceSession，避免大体积 protobuf 序列化峰值内存。
     """
     if not os.path.exists(onnx_path):
         raise FileNotFoundError(f"ONNX Model not found: {onnx_path}")
@@ -152,6 +162,11 @@ def load_session_with_fp16_conversion(
 
     model_proto = onnx.load(onnx_path, load_external_data=False)
     fp16_arr = fp16_memmap if fp16_memmap is not None else open_fp16_memmap(fp16_bin_path)
+    ext_inits: Optional[Dict[str, np.ndarray]] = (
+        {}
+        if (should_use_external_initializers() and hasattr(sess_options, "add_external_initializers"))
+        else None
+    )
 
     if role == "t2s_stage":
         model_proto, _ = optimize_t2s_decoder_proto(
@@ -160,6 +175,7 @@ def load_session_with_fp16_conversion(
             is_stage=True,
             precision=t2s_precision,
             shared_weight_cache=shared_weight_cache,
+            external_initializers=ext_inits,
         )
     elif role == "t2s_first":
         model_proto, _ = optimize_t2s_decoder_proto(
@@ -168,34 +184,51 @@ def load_session_with_fp16_conversion(
             is_stage=False,
             precision=t2s_precision,
             shared_weight_cache=shared_weight_cache,
+            external_initializers=ext_inits,
         )
     elif role == "vits":
-        model_proto, _ = fold_vits_weight_norm_proto(model_proto, fp16_arr=fp16_arr)
+        model_proto, _ = fold_vits_weight_norm_proto(
+            model_proto,
+            fp16_arr=fp16_arr,
+            external_initializers=ext_inits,
+        )
+    elif role == "hubert" and get_aux_model_precision("hubert") == T2S_PRECISION_INT8:
+        model_proto, q_ops = optimize_generic_linear_int8_proto(
+            model_proto,
+            fp16_arr=fp16_arr,
+            external_initializers=ext_inits,
+        )
+        if q_ops > 0:
+            logger.info("Quantized %d linear ops in CN-HuBERT to dynamic INT8.", q_ops)
     else:
-        inject_fp16_external_data_memmap(model_proto, fp16_arr)
+        inject_fp16_external_data_memmap(model_proto, fp16_arr, external_initializers=ext_inits)
 
     try:
-        serialized = model_proto.SerializeToString()
-        del model_proto
-        session = InferenceSession(
-            serialized,
+        session = create_session_from_proto(
+            model_proto,
             providers=providers,
-            sess_options=sess_options
+            sess_options=sess_options,
+            external_initializers=ext_inits,
+            shared_ort_values=shared_ort_values,
         )
         return session
     except Exception as e:
         logger.error(f"Failed to load in-memory model {os.path.basename(onnx_path)}: {e}")
         raise e
+    finally:
+        if ext_inits is not None:
+            ext_inits.clear()
 
 
 class ModelManager:
     def __init__(self):
-        capacity_str = os.getenv('Max_Cached_Character_Models', '3')
         self.character_to_model: Dict[str, Dict[str, Optional[InferenceSession]]] = LRUCacheDict(
-            capacity=int(capacity_str)
+            capacity=get_max_cached_character_models()
         )
         self.character_to_language: Dict[str, str] = {}
         self.character_model_paths: Dict[str, str] = {}
+        self._character_last_used: Dict[str, float] = {}
+        self._shared_last_used: Dict[str, float] = {}
         self.providers = ["CPUExecutionProvider"]
 
         self.cn_hubert: Optional[InferenceSession] = None
@@ -203,10 +236,20 @@ class ModelManager:
         self.roberta_model: Optional[InferenceSession] = None
         self.roberta_tokenizer: Optional[Tokenizer] = None
 
+    def touch_shared(self, name: str) -> None:
+        self._shared_last_used[name] = time.monotonic()
+
+    def loaded_session_characters(self) -> List[str]:
+        return sorted(self.character_to_model.keys())
+
     def load_roberta_model(self) -> bool:
+        if os.getenv("GENIE_ENABLE_ROBERTA", "1").strip().lower() in {"0", "false", "no", "off"}:
+            return False
+
         # 将原来的“固定路径加载”替换为“先解析资源路径再加载”。
         # 这样历史本地目录布局和 Hugging Face ONNX 布局都能正常工作。
         if self.roberta_model is not None and self.roberta_tokenizer is not None:
+            self.touch_shared("roberta")
             return True
 
         model_path, tokenizer_path = resolve_roberta_assets()
@@ -218,12 +261,48 @@ class ModelManager:
             return False
 
         try:
-            self.roberta_model = onnxruntime.InferenceSession(
-                model_path,
-                providers=self.providers,
-                sess_options=create_cpu_session_options(role="roberta"),
-            )
+            sess_options = create_cpu_session_options(role="roberta")
+            roberta_precision = get_aux_model_precision("roberta")
+            loaded_session: Optional[InferenceSession] = None
+            if roberta_precision == T2S_PRECISION_INT8:
+                try:
+                    ext_inits: Optional[Dict[str, np.ndarray]] = (
+                        {}
+                        if (should_use_external_initializers() and hasattr(sess_options, "add_external_initializers"))
+                        else None
+                    )
+                    proto = onnx.load(model_path, load_external_data=True)
+                    proto, q_ops = optimize_generic_linear_int8_proto(
+                        proto,
+                        external_initializers=ext_inits,
+                    )
+                    if q_ops > 0:
+                        loaded_session = create_session_from_proto(
+                            proto,
+                            providers=self.providers,
+                            sess_options=sess_options,
+                            external_initializers=ext_inits,
+                        )
+                        logger.info("Loaded RoBERTa with %d dynamic INT8 linear ops from %s", q_ops, model_path)
+                    else:
+                        del proto
+                    if ext_inits is not None:
+                        ext_inits.clear()
+                except Exception as opt_exc:
+                    logger.warning("RoBERTa INT8 optimization fell back to raw ONNX: %s", opt_exc)
+                    loaded_session = None
+
+            if loaded_session is None:
+                loaded_session = onnxruntime.InferenceSession(
+                    model_path,
+                    providers=self.providers,
+                    sess_options=sess_options,
+                )
+
+            self.roberta_model = loaded_session
             self.roberta_tokenizer = Tokenizer.from_file(tokenizer_path)
+            self.touch_shared("roberta")
+            trim_process_memory()
             logger.info("Successfully loaded RoBERTa model from %s", model_path)
             return True
         except Exception as e:
@@ -235,6 +314,7 @@ class ModelManager:
 
     def load_sv_model(self, model_path: str = SV_MODEL) -> bool:
         if self.speaker_verification_model is not None:
+            self.touch_shared("sv")
             return True
         try:
             self.speaker_verification_model = onnxruntime.InferenceSession(
@@ -242,7 +322,8 @@ class ModelManager:
                 providers=self.providers,
                 sess_options=create_cpu_session_options(role="sv"),
             )
-            logger.info(f"Successfully loaded Speaker Verification model.")
+            self.touch_shared("sv")
+            logger.info("Successfully loaded Speaker Verification model.")
             return True
         except Exception as e:
             logger.error(
@@ -253,6 +334,7 @@ class ModelManager:
 
     def load_cn_hubert(self, model_path: str = GSVModelFile.HUBERT_MODEL) -> bool:
         if self.cn_hubert is not None:
+            self.touch_shared("hubert")
             return True
         try:
             sess_options = create_cpu_session_options(role="hubert")
@@ -271,6 +353,8 @@ class ModelManager:
                     providers=self.providers,
                     sess_options=sess_options,
                 )
+            self.touch_shared("hubert")
+            trim_process_memory()
             logger.info("Successfully loaded CN_HuBERT model.")
             return True
         except Exception as e:
@@ -284,6 +368,7 @@ class ModelManager:
         character_name = character_name.lower()
         language = self.character_to_language.get(character_name, 'Japanese')
         if character_name in self.character_to_model:
+            self._character_last_used[character_name] = time.monotonic()
             model_map: dict = self.character_to_model[character_name]
             # 简化获取逻辑
             t2s_first_stage_decoder = model_map.get(GSVModelFile.T2S_FIRST_STAGE_DECODER_FP32) or \
@@ -332,9 +417,11 @@ class ModelManager:
             if existing_dir and os.path.normpath(existing_dir) == normalized_model_dir:
                 _ = self.character_to_model[character_name]
                 self.character_to_language[character_name] = language
+                self._character_last_used[character_name] = time.monotonic()
                 return True
             del self.character_to_model[character_name]
-            gc.collect()
+            self._character_last_used.pop(character_name, None)
+            trim_process_memory()
 
         model_dict: Dict[str, Optional[InferenceSession]] = {}
 
@@ -362,10 +449,11 @@ class ModelManager:
             GSVModelFile.T2S_STAGE_DECODER_FP32,
         ]
 
-        # 两个 T2S 解码器共享同一份 t2s_shared_fp16.bin：仅打开一次 memmap 并复用量化/转置权重
+        # 两个 T2S 解码器共享同一份 t2s_shared_fp16.bin：仅打开一次 memmap 并复用量化/转置权重与 OrtValue
         t2s_shared_bin = os.path.join(model_dir, GSVModelFile.T2S_DECODER_WEIGHT_FP16)
         t2s_memmap: Optional[np.ndarray] = open_fp16_memmap(t2s_shared_bin) if os.path.exists(t2s_shared_bin) else None
         t2s_weight_cache: Dict[str, Tuple[np.ndarray, ...]] = {}
+        t2s_shared_ort_values: Dict[str, onnxruntime.OrtValue] = {}
         t2s_precision = get_t2s_precision()
 
         try:
@@ -389,6 +477,7 @@ class ModelManager:
                             fp16_memmap=t2s_memmap if is_t2s else None,
                             shared_weight_cache=t2s_weight_cache if is_t2s else None,
                             t2s_precision=t2s_precision if is_t2s else None,
+                            shared_ort_values=t2s_shared_ort_values if is_t2s else None,
                         )
                     else:
                         model_dict[model_file] = onnxruntime.InferenceSession(
@@ -407,12 +496,17 @@ class ModelManager:
                 f"Character {character_name.capitalize()} loaded successfully.\n"
                 f"- Model Path: {model_dir}\n"
                 f"- Model Type: {'V2ProPlus' if is_v2pp else 'V2'}\n"
-                f"- T2S CPU Mode: {t2s_precision}"
+                f"- T2S CPU Mode: {t2s_precision}\n"
+                f"- Memory Profile: {get_memory_profile()}"
             )
 
             self.character_to_model[character_name] = model_dict
             self.character_to_language[character_name] = language
             self.character_model_paths[character_name] = model_dir
+            self._character_last_used[character_name] = time.monotonic()
+            for stale_key in list(self._character_last_used.keys()):
+                if stale_key not in self.character_to_model:
+                    self._character_last_used.pop(stale_key, None)
             return True
 
         except Exception as e:
@@ -423,21 +517,116 @@ class ModelManager:
             return False
         finally:
             t2s_weight_cache.clear()
+            t2s_shared_ort_values.clear()
             del t2s_memmap
+            trim_process_memory()
+
+    def unload_auxiliary_models(
+        self,
+        *,
+        unload_hubert: bool = True,
+        unload_sv: bool = True,
+        unload_roberta: bool = False,
+    ) -> List[str]:
+        """Release one-shot/auxiliary shared ONNX sessions to reclaim RSS while keeping cached embeddings."""
+        unloaded: List[str] = []
+        if unload_hubert and self.cn_hubert is not None:
+            self.cn_hubert = None
+            self._shared_last_used.pop("hubert", None)
+            unloaded.append("cn_hubert")
+        if unload_sv and self.speaker_verification_model is not None:
+            self.speaker_verification_model = None
+            self._shared_last_used.pop("sv", None)
+            unloaded.append("speaker_verification")
+        if unload_roberta and (self.roberta_model is not None or self.roberta_tokenizer is not None):
+            self.roberta_model = None
+            self.roberta_tokenizer = None
+            self._shared_last_used.pop("roberta", None)
+            unloaded.append("roberta")
+        if unloaded:
+            trim_process_memory()
+            logger.info("Released auxiliary ONNX sessions to save memory: %s", ", ".join(unloaded))
+        return unloaded
+
+    def evict_cached_sessions(
+        self,
+        *,
+        include_characters: bool = True,
+        include_shared: bool = True,
+    ) -> Dict[str, List[str]]:
+        """Evict resident ONNX sessions while preserving registered character paths for transparent reload."""
+        evicted_characters: List[str] = []
+        if include_characters and self.character_to_model:
+            evicted_characters = sorted(self.character_to_model.keys())
+            self.character_to_model.clear()
+            self._character_last_used.clear()
+        evicted_shared: List[str] = []
+        if include_shared:
+            evicted_shared = self.unload_auxiliary_models(
+                unload_hubert=True,
+                unload_sv=True,
+                unload_roberta=True,
+            )
+        if evicted_characters or not evicted_shared:
+            trim_process_memory()
+        return {
+            "evicted_characters": evicted_characters,
+            "evicted_shared": evicted_shared,
+        }
+
+    def evict_idle_models(self, idle_seconds: float, now: Optional[float] = None) -> Dict[str, List[str]]:
+        """Evict ONNX sessions that have been idle for >= idle_seconds, preserving reload metadata."""
+        if idle_seconds <= 0:
+            return {"evicted_characters": [], "evicted_shared": []}
+        ts = time.monotonic() if now is None else now
+        evicted_characters: List[str] = []
+        for char_key in list(self.character_to_model.keys()):
+            last = self._character_last_used.get(char_key, 0.0)
+            if (ts - last) >= idle_seconds:
+                self.character_to_model.pop(char_key, None)
+                self._character_last_used.pop(char_key, None)
+                evicted_characters.append(char_key)
+
+        unload_hubert = self.cn_hubert is not None and (ts - self._shared_last_used.get("hubert", 0.0)) >= idle_seconds
+        unload_sv = (
+            self.speaker_verification_model is not None
+            and (ts - self._shared_last_used.get("sv", 0.0)) >= idle_seconds
+        )
+        unload_roberta = (
+            self.roberta_model is not None
+            and (ts - self._shared_last_used.get("roberta", 0.0)) >= idle_seconds
+        )
+        evicted_shared = self.unload_auxiliary_models(
+            unload_hubert=unload_hubert,
+            unload_sv=unload_sv,
+            unload_roberta=unload_roberta,
+        )
+        if evicted_characters:
+            trim_process_memory()
+            logger.info(
+                "Evicted idle character ONNX sessions (reloadable on demand): %s",
+                ", ".join(sorted(evicted_characters)),
+            )
+        return {
+            "evicted_characters": sorted(evicted_characters),
+            "evicted_shared": evicted_shared,
+        }
 
     def remove_all_character(self) -> None:
         self.character_to_model.clear()
         self.character_to_language.clear()
         self.character_model_paths.clear()
-        gc.collect()
+        self._character_last_used.clear()
+        trim_process_memory()
 
     def remove_character(self, character_name: str) -> None:
         character_name = character_name.lower()
         removed_model = self.character_to_model.pop(character_name, None) is not None
         removed_lang = self.character_to_language.pop(character_name, None) is not None
         removed_path = self.character_model_paths.pop(character_name, None) is not None
+        self._character_last_used.pop(character_name, None)
         if removed_model:
-            gc.collect()
+            trim_process_memory()
         if removed_model or removed_lang or removed_path:
             logger.info(f"Character {character_name.capitalize()} removed successfully.")
 

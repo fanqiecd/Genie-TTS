@@ -1,6 +1,11 @@
 from ..Utils.Utils import LRUCacheDict
 from ..GetPhonesAndBert import get_phones_and_bert
 from ..Audio.Audio import load_audio
+from ..Core.ModelOptimizer import (
+    get_max_cached_reference_audio,
+    should_release_aux_models,
+    trim_process_memory,
+)
 from ..ModelManager import model_manager
 
 from onnxruntime import InferenceSession
@@ -13,7 +18,7 @@ from typing import Optional, Dict, Tuple
 
 class ReferenceAudio:
     _prompt_cache: Dict[tuple[str, str], 'ReferenceAudio'] = LRUCacheDict(
-        capacity=int(os.getenv('Max_Cached_Reference_Audio', '10')))
+        capacity=get_max_cached_reference_audio())
 
     def __new__(cls, prompt_wav: str, prompt_text: str, language: str):
         cache_key = (prompt_wav, language)
@@ -58,6 +63,8 @@ class ReferenceAudio:
         self.ssl_content: Optional[np.ndarray] = model_manager.cn_hubert.run(
             None, {'input_values': self.audio_16k}
         )[0]
+        if should_release_aux_models():
+            model_manager.unload_auxiliary_models(unload_hubert=True, unload_sv=False, unload_roberta=False)
 
         self.global_emb: Optional[np.ndarray] = None
         self.global_emb_advanced: Optional[np.ndarray] = None
@@ -79,6 +86,7 @@ class ReferenceAudio:
     def clear_cache(cls) -> None:
         """清空 ReferenceAudio 的缓存"""
         cls._prompt_cache.clear()
+        trim_process_memory()
 
     def update_global_emb(self, prompt_encoder: InferenceSession) -> None:
         try:
@@ -96,6 +104,8 @@ class ReferenceAudio:
 
         if model_manager.load_sv_model():
             sv_emb = model_manager.speaker_verification_model.run(None, {'waveform': self.audio_16k})[0]
+            if should_release_aux_models():
+                model_manager.unload_auxiliary_models(unload_hubert=False, unload_sv=True, unload_roberta=False)
             global_emb, global_emb_advanced = prompt_encoder.run(None, {
                 'ref_audio': self.audio_32k,
                 'sv_emb': sv_emb,

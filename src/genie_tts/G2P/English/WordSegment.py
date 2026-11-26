@@ -19,17 +19,17 @@ class WordSegmenter:
         self.bigrams: Dict[str, float] = {}
         self.words: List[str] = []
         self.total: float = 0.0
+        self._loaded: bool = False
 
     def load(self, data_directory: str):
         """
-        Load unigram, bigram, and word counts from the specified data directory.
-        This is the main modification from the original library.
+        Load unigram and bigram counts from the specified data directory.
+        Skips loading unused words.txt (~5-10MB) to keep memory footprint lean.
         """
         unigrams_path = os.path.join(data_directory, 'unigrams.txt')
         bigrams_path = os.path.join(data_directory, 'bigrams.txt')
-        words_path = os.path.join(data_directory, 'words.txt')
 
-        for file_path in [unigrams_path, bigrams_path, words_path]:
+        for file_path in [unigrams_path, bigrams_path]:
             if not os.path.exists(file_path):
                 raise FileNotFoundError(
                     f"Word segmentation data file not found: {file_path}. "
@@ -38,10 +38,8 @@ class WordSegmenter:
 
         self.unigrams.update(self._parse(unigrams_path))
         self.bigrams.update(self._parse(bigrams_path))
-        with io.open(words_path, encoding='utf-8') as reader:
-            self.words.extend(reader.read().splitlines())
-
         self.total = self.TOTAL
+        self._loaded = True
 
     @staticmethod
     def _parse(filename: str) -> Dict[str, float]:
@@ -130,14 +128,19 @@ class WordSegmenter:
 
 
 # --- Public Interface ---
-# Create a single instance to be used by the importing module.
+# Lazily load unigrams/bigrams (~80MB) only when an unknown compound English word actually needs segmentation.
 
 _segmenter = WordSegmenter()
-_segmenter.load(os.path.join(English_G2P_DIR, 'wordsegment'))
+
+
+def _ensure_segmenter_loaded() -> WordSegmenter:
+    if not _segmenter._loaded:
+        _segmenter.load(os.path.join(English_G2P_DIR, 'wordsegment'))
+    return _segmenter
 
 
 def segment_text(text: str) -> List[str]:
     """
     Public function to segment a text string into a list of words.
     """
-    return _segmenter.segment(text)
+    return _ensure_segmenter_loaded().segment(text)

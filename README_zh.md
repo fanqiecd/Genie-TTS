@@ -250,7 +250,7 @@ genie.start_server(
 | **批量/多角色对话** | `POST /v1/tts/batch` | 批量合成或跨角色拼接单轨音频，支持返回逐句毫秒级时间戳 |
 | **长文本异步任务** | `POST /v1/tasks/tts` · `GET /v1/tasks/{id}` · `GET /v1/tasks/{id}/audio` | 提交长文本后台合成（`202 Accepted`）、轮询进度、下载成品音频或取消任务 |
 | **音色与参考音频** | `GET/POST/DELETE /v1/voices` · `/v1/voices/{id}/references[/upload]` | 查询/加载/卸载音色，支持 Base64 或 `multipart/form-data` 在线上传参考音频并管理多情感预设 |
-| **可观测性与调试** | `GET /` · `GET /docs` · `GET /v1/status` · `GET /v1/metrics` | 内置零依赖 Web 试听台、Swagger 文档、CPU 优化状态与平均 RTF 指标 |
+| **可观测性与运维** | `GET /` · `GET /docs` · `GET /v1/status` · `GET /v1/metrics` · `POST /v1/system/trim` | 内置零依赖 Web 试听台、Swagger 文档、CPU/RSS 内存监控、平均 RTF 指标与手动释放内存接口 |
 
 ### OpenAI SDK 零改动接入示例
 
@@ -273,29 +273,40 @@ with client.audio.speech.with_streaming_response.create(
 
 ---
 
-## 🐳 Docker 部署
+## 🐳 Docker 部署（含 1GB–2GB 低配服务器常驻方案）
 
-Genie-TTS 提供多阶段构建的 CPU `Dockerfile` 与 `docker-compose.yml`，支持 `linux/amd64` 与 `linux/arm64` 架构，完整支持中、英、日、韩四语种推理。
+Genie-TTS 提供多阶段精简构建的 CPU `Dockerfile`、标准 `docker-compose.yml` 与低配专用 `docker-compose.lite.yml`，支持 `linux/amd64` 与 `linux/arm64` 双架构：
+
+- **`ghcr.io/fanqiecd/genie-tts:latest`**：完整中/英/日/韩四语种（已剔除 `hf_xet`、`sounddevice`、`watchfiles`、`pip`/`wheel`、`onnx/backend/test` 与冗余字节码）。
+- **`ghcr.io/fanqiecd/genie-tts:slim`**：中英双语超轻量镜像（按需构建 `GENIE_LANGS=zh,en`，跳过日语/韩语大型 MeCab 词典，再省 ~180MB 镜像体积）。
 
 ### 快速启动
 
 ```bash
-# 1.（可选）复制环境变量模板并按需修改镜像源与参数
+# 方式 A：标准部署（四语种全功能，默认已开启低内存常驻优化）
 cp .env.example .env
-
-# 2. 直接拉取 GitHub Packages 预构建镜像启动（推荐，支持 amd64 / arm64）
 docker compose pull && docker compose up -d
 
-# 或本地自行构建启动：
-# docker compose up -d --build
+# 方式 B：低配服务器超轻量常驻（1C/1GB - 2C/2GB VPS 推荐，拉取 :slim 镜像并跳过 RoBERTa）
+docker compose -f docker-compose.lite.yml pull && docker compose -f docker-compose.lite.yml up -d
 
-# 3. 检查服务健康状态
-curl http://127.0.0.1:8000/health
+# 或本地按需仅打包指定语种（例如仅中英：GENIE_LANGS=zh,en）
+# GENIE_LANGS=zh,en docker compose up -d --build
+
+# 检查服务健康状态与实时 RSS 内存
+curl http://127.0.0.1:8000/v1/status
 ```
 
-也可以直接使用 `docker run` 拉取预构建镜像：`ghcr.io/fanqiecd/genie-tts:latest`。
-
 > **中国大陆网络环境：** 如需本地构建，在执行 `docker compose up -d --build` 前取消 `.env` 中 `APT_MIRROR`、`PIP_INDEX_URL` 和 `HF_ENDPOINT=https://hf-mirror.com` 的注释即可自动使用国内镜像加速构建与模型下载。
+
+### 低内存常驻优化机制
+
+Docker 镜像默认启用 `GENIE_MEMORY_PROFILE=low` 与 `MALLOC_ARENA_MAX=2`，让低成本 VPS 也能轻松 24/7 常驻运行：
+
+1. **零拷贝外部权重加载（`add_external_initializers`）**：消除加载模型时 250–500MB 的 protobuf 序列化内存尖峰，防止小内存服务器 OOM。
+2. **关闭 ORT Arena 常驻膨胀 + Linux `malloc_trim(0)`**：单角色推理活跃内存较默认模式再降约 **50%+**，且自动适配容器 cgroup CPU 配额与关闭忙等自旋（`GENIE_ORT_ALLOW_SPINNING=0`）。
+3. **一次性辅助模型用后即放（`GENIE_RELEASE_AUX_MODELS=1`）**：CN-HuBERT（~400MB）与声纹模型（~80MB）在提取参考音特征缓存后立即释放，并支持 RoBERTa `fp16` 下载（体积减半）+ 动态 `int8` 量化（内存降约 4x）。
+4. **空闲自动卸载 + 无感重载（`GENIE_IDLE_UNLOAD_SECONDS=300`）**：服务空闲达到阈值后自动释放 ONNX 会话（常驻 RSS 降至 ~80–120MB），下次请求到达时透明热重载；亦支持随时调用 `POST /v1/system/trim` 手动回收内存。
 
 ### 使用预设角色快速测试
 
@@ -320,12 +331,16 @@ curl -X POST http://127.0.0.1:8000/tts \
 | `./CharacterModels:/app/CharacterModels` | 空 | 自定义或预设角色 ONNX 模型目录 |
 | `./ReferenceAudios:/app/ReferenceAudios` | 空 | 参考音频目录（支持 `.wav`/`.mp3`/`.flac`/`.ogg`/`.aiff`） |
 | `./Output:/app/Output` | 空 | `/tts` 传入 `save_path` 时的输出目录 |
+| `GENIE_MEMORY_PROFILE` | Docker:`low` / 本机:`balanced` | 内存策略：`low`（低配 VPS 推荐）、`balanced`（Arena 推理后自动收缩）或 `performance`（极限速度） |
+| `GENIE_RELEASE_AUX_MODELS` | Docker:`1` | 提取参考音嵌入后立即释放 CN-HuBERT / 声纹模型（节省 ~450MB 常驻内存） |
+| `GENIE_IDLE_UNLOAD_SECONDS` | Docker:`300` | 空闲自动释放 ONNX 会话秒数（`0` 关闭；释放后下次请求自动重载） |
+| `GENIE_TASK_MAX_MEMORY_MB` | `64` (`low`) / `256` | 异步长文本任务结果音频在内存中的总占用上限（MB） |
 | `GENIE_AUTO_DOWNLOAD` | `1` | 挂载目录为空时自动下载 `GenieData` |
-| `GENIE_DOWNLOAD_ROBERTA` | `1` | 是否顺带下载中文 RoBERTa（非中文场景可设为 `0` 跳过约 1.2GB 下载） |
-| `GENIE_PRELOAD_CHARACTERS` | *(空)* | 启动时自动预加载的预设角色列表，逗号分隔（如 `mika,feibi`） |
-| `GENIE_T2S_PRECISION` | `int8` | T2S CPU 优化模式：`int8`（默认，融合 Transformer + `DynamicQuantizeMatMul`，推理提速约 2x、T2S 权重内存减少约 4x）、`fp32`（无损融合）或 `raw` |
+| `GENIE_DOWNLOAD_ROBERTA` / `GENIE_ROBERTA_VARIANT` / `GENIE_ROBERTA_PRECISION` | `1` / `fp16` / `int8` | 中文 RoBERTa 开关、下载精度（`fp16` 省一半磁盘）与运行量化精度（`int8` 省约 4x 内存）；低配可设 `GENIE_DOWNLOAD_ROBERTA=0` |
+| `GENIE_LANGS` *(构建参数)* | `all` | 镜像内打包语种：`all` 或子集如 `zh,en`（`:slim` 镜像默认值，约小 180MB） |
+| `GENIE_T2S_PRECISION` | `int8` | T2S CPU 优化模式：`int8`（默认，融合 Transformer + `DynamicQuantizeMatMul`）、`fp32`（无损融合）或 `raw` |
 | `GENIE_FOLD_VITS_WEIGHT_NORM` | `1` | 加载时无损预折叠 VITS `weight_norm` 权重（`1`/`0`） |
-| `GENIE_ORT_INTRA_THREADS` / `GENIE_ORT_T2S_STAGE_THREADS` | *(自动)* | 可选 ONNX Runtime 线程数覆写（默认按物理核心数分角色自动调优） |
+| `GENIE_ORT_INTRA_THREADS` / `GENIE_ORT_T2S_STAGE_THREADS` | *(自动)* | 可选 ONNX Runtime 线程数覆写（默认按物理核与容器 cgroup CPU 配额自动调优） |
 | `HF_ENDPOINT` | `https://huggingface.co` | HuggingFace 地址（国内可设为 `https://hf-mirror.com`） |
 
 ---

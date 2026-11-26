@@ -256,7 +256,7 @@ genie.start_server(
 | **Batch & Dialogue** | `POST /v1/tts/batch` | Multi-line or multi-voice dialogue synthesis with optional single-track merging and per-segment millisecond timestamps |
 | **Async Long-Text Jobs** | `POST /v1/tasks/tts` · `GET /v1/tasks/{id}` · `GET /v1/tasks/{id}/audio` | Non-blocking background synthesis (`202 Accepted`), progress polling, audio download, and cancellation |
 | **Voices & References** | `GET/POST/DELETE /v1/voices` · `/v1/voices/{id}/references[/upload]` | Discover/load/unload voices, upload reference audio via Base64 or `multipart/form-data`, and manage named emotion presets |
-| **Observability & UI** | `GET /` · `GET /docs` · `GET /v1/status` · `GET /v1/metrics` | Interactive HTML5 playground, Swagger/ReDoc docs, CPU optimization status, and live RTF telemetry |
+| **Observability & Ops** | `GET /` · `GET /docs` · `GET /v1/status` · `GET /v1/metrics` · `POST /v1/system/trim` | Interactive HTML5 playground, Swagger/ReDoc docs, CPU/RSS memory telemetry, live RTF stats, and on-demand memory trim |
 
 ### OpenAI Python SDK Drop-in Example
 
@@ -279,29 +279,40 @@ with client.audio.speech.with_streaming_response.create(
 
 ---
 
-## 🐳 Docker Deployment
+## 🐳 Docker Deployment (Low-Cost 1GB–2GB VPS Ready)
 
-Genie-TTS provides a multi-stage CPU `Dockerfile` and `docker-compose.yml` supporting both `linux/amd64` and `linux/arm64` (including Chinese, English, Japanese, and Korean TTS).
+Genie-TTS provides a slim multi-stage CPU `Dockerfile`, standard `docker-compose.yml`, and low-memory `docker-compose.lite.yml` for both `linux/amd64` and `linux/arm64`:
+
+- **`ghcr.io/fanqiecd/genie-tts:latest`**: Full 4-language image (`zh,en,ja,ko`), stripped of `hf_xet`, `sounddevice`, `watchfiles`, `pip`/`wheel`, `onnx/backend/test`, and bytecode.
+- **`ghcr.io/fanqiecd/genie-tts:slim`**: Ultra-lightweight Chinese+English image (`GENIE_LANGS=zh,en`), omitting Japanese/Korean MeCab dictionaries (~180MB smaller).
 
 ### Quick Start
 
 ```bash
-# 1. (Optional) Copy environment template and customize mirrors/settings
+# Option A: Full 4-language image (low-memory resident defaults enabled)
 cp .env.example .env
-
-# 2. Pull the prebuilt multi-arch image from GitHub Packages and start (recommended)
 docker compose pull && docker compose up -d
 
-# Or build locally instead:
-# docker compose up -d --build
+# Option B: Ultra-lightweight 1C/1GB - 2C/2GB VPS preset (:slim image, skips RoBERTa)
+docker compose -f docker-compose.lite.yml pull && docker compose -f docker-compose.lite.yml up -d
 
-# 3. Verify server health
-curl http://127.0.0.1:8000/health
+# Or build locally with only the languages you need (e.g. GENIE_LANGS=zh,en)
+# GENIE_LANGS=zh,en docker compose up -d --build
+
+# Check service health and live RSS memory
+curl http://127.0.0.1:8000/v1/status
 ```
 
-Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published automatically via GitHub Actions to `ghcr.io/fanqiecd/genie-tts:latest`.
-
 > **Mainland China users:** Uncomment `APT_MIRROR`, `PIP_INDEX_URL`, and `HF_ENDPOINT=https://hf-mirror.com` in `.env` before building or running.
+
+### Low-Memory Resident Optimizations
+
+Docker defaults to `GENIE_MEMORY_PROFILE=low` and `MALLOC_ARENA_MAX=2` so budget VPS instances can keep Genie-TTS resident 24/7:
+
+1. **Zero-copy ORT external initializers (`add_external_initializers`)**: Eliminates the 250–500MB protobuf serialization RAM spike during model load to prevent OOM kills.
+2. **Arena-free low-RAM mode + Linux `malloc_trim(0)`**: Cuts active single-voice RSS by **>50%**, detects container cgroup CPU quotas, and disables ORT busy-wait spinning (`GENIE_ORT_ALLOW_SPINNING=0`).
+3. **Transient auxiliary extractors (`GENIE_RELEASE_AUX_MODELS=1`)**: Immediately unloads CN-HuBERT (~400MB) and Speaker Verification (~80MB) after caching reference embeddings; supports `fp16` RoBERTa downloads (half disk size) and dynamic `int8` quantization (~4x lower RAM).
+4. **Idle session auto-eviction (`GENIE_IDLE_UNLOAD_SECONDS=300`)**: Drops idle ONNX sessions down to ~80–120MB RSS and transparently reloads registered voices on the next request; manual trim is also exposed via `POST /v1/system/trim`.
 
 ### Quick API Test with Predefined Character
 
@@ -326,12 +337,16 @@ curl -X POST http://127.0.0.1:8000/tts \
 | `./CharacterModels:/app/CharacterModels` | Empty | Custom or predefined ONNX character models |
 | `./ReferenceAudios:/app/ReferenceAudios` | Empty | Reference audio files (`.wav`, `.mp3`, `.flac`, `.ogg`, `.aiff`) |
 | `./Output:/app/Output` | Empty | Output directory when `save_path` is passed to `/tts` |
+| `GENIE_MEMORY_PROFILE` | Docker:`low` / Local:`balanced` | Memory policy: `low` (budget VPS), `balanced` (arena shrinkage after run), or `performance` |
+| `GENIE_RELEASE_AUX_MODELS` | Docker:`1` | Release CN-HuBERT & SV immediately after reference embedding extraction (~450MB saved) |
+| `GENIE_IDLE_UNLOAD_SECONDS` | Docker:`300` | Auto-evict idle ONNX sessions after N seconds (`0` disables; voices reload transparently) |
+| `GENIE_TASK_MAX_MEMORY_MB` | `64` (`low`) / `256` | RAM ceiling (MB) for completed async task audio payloads |
 | `GENIE_AUTO_DOWNLOAD` | `1` | Auto-download `GenieData` on first startup if empty |
-| `GENIE_DOWNLOAD_ROBERTA` | `1` | Download optional Chinese RoBERTa (`0` to skip ~1.2GB download if not using Chinese) |
-| `GENIE_PRELOAD_CHARACTERS` | *(empty)* | Comma-separated predefined characters to preload at startup (e.g. `mika,feibi`) |
-| `GENIE_T2S_PRECISION` | `int8` | T2S CPU optimization mode: `int8` (fused Transformer + `DynamicQuantizeMatMul`, ~2x faster & ~4x less T2S RAM), `fp32` (lossless fused FP32), or `raw` |
+| `GENIE_DOWNLOAD_ROBERTA` / `GENIE_ROBERTA_VARIANT` / `GENIE_ROBERTA_PRECISION` | `1` / `fp16` / `int8` | Optional Chinese RoBERTa download toggle, variant (`fp16` = half disk), and runtime quantization (`int8` = ~4x less RAM) |
+| `GENIE_LANGS` *(build arg)* | `all` | Language G2P packs bundled in image (`all` or subset like `zh,en` for `:slim`, ~180MB smaller) |
+| `GENIE_T2S_PRECISION` | `int8` | T2S CPU optimization mode: `int8` (fused Transformer + `DynamicQuantizeMatMul`), `fp32` (lossless fused), or `raw` |
 | `GENIE_FOLD_VITS_WEIGHT_NORM` | `1` | Lossless load-time folding of VITS `weight_norm` layers (`1`/`0`) |
-| `GENIE_ORT_INTRA_THREADS` / `GENIE_ORT_T2S_STAGE_THREADS` | *(auto)* | Optional ONNX Runtime CPU thread count overrides (auto-tuned to physical cores by default) |
+| `GENIE_ORT_INTRA_THREADS` / `GENIE_ORT_T2S_STAGE_THREADS` | *(auto)* | Optional ORT thread count overrides (auto-tuned to physical cores & cgroup CPU limits) |
 | `HF_ENDPOINT` | `https://huggingface.co` | HuggingFace endpoint (set `https://hf-mirror.com` for China mirror) |
 
 ---

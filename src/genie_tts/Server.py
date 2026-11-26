@@ -46,8 +46,14 @@ from .API.VoiceRegistry import VALID_LANGUAGES, voice_registry
 from .Audio.ReferenceAudio import ReferenceAudio
 from .Core.ModelOptimizer import (
     detect_physical_cores,
+    get_idle_unload_seconds,
+    get_memory_profile,
+    get_process_memory_mb,
     get_t2s_precision,
     should_fold_vits_weight_norm,
+    should_release_aux_models,
+    should_use_cpu_mem_arena,
+    trim_process_memory,
 )
 from .Core.TTSPlayer import tts_player
 from .ModelManager import model_manager
@@ -172,10 +178,59 @@ def _preload_characters_from_env(skip_loaded: bool = False) -> None:
         voice_registry.sync_from_internal(canonical)
 
 
+_idle_reaper_stop = threading.Event()
+_idle_reaper_thread: Optional[threading.Thread] = None
+
+
+def _idle_reaper_loop() -> None:
+    while not _idle_reaper_stop.is_set():
+        idle_secs = get_idle_unload_seconds()
+        if idle_secs <= 0:
+            break
+        wait_interval = min(30.0, max(1.0, idle_secs / 2.0))
+        if _idle_reaper_stop.wait(timeout=wait_interval):
+            break
+        if _tts_lock.acquire(blocking=False):
+            try:
+                model_manager.evict_idle_models(idle_secs)
+                task_manager.trim_completed()
+            except Exception as exc:
+                logger.warning("Idle memory reaper tick failed: %s", exc)
+            finally:
+                _tts_lock.release()
+
+
+def _start_idle_reaper() -> None:
+    global _idle_reaper_thread
+    if get_idle_unload_seconds() <= 0:
+        return
+    if _idle_reaper_thread is not None and _idle_reaper_thread.is_alive():
+        return
+    _idle_reaper_stop.clear()
+    _idle_reaper_thread = threading.Thread(
+        target=_idle_reaper_loop,
+        name="genie-tts-idle-reaper",
+        daemon=True,
+    )
+    _idle_reaper_thread.start()
+
+
+def _stop_idle_reaper() -> None:
+    global _idle_reaper_thread
+    _idle_reaper_stop.set()
+    if _idle_reaper_thread is not None and _idle_reaper_thread.is_alive():
+        _idle_reaper_thread.join(timeout=2.0)
+    _idle_reaper_thread = None
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     _preload_characters_from_env(skip_loaded=True)
-    yield
+    _start_idle_reaper()
+    try:
+        yield
+    finally:
+        _stop_idle_reaper()
 
 
 OPENAPI_TAGS = [
@@ -826,11 +881,32 @@ def health_endpoint():
     }
 
 
+class TrimMemoryRequest(BaseModel):
+    evict_characters: bool = Field(
+        default=False,
+        description="Evict cached character ONNX sessions from RAM (they remain registered and reload transparently on next request).",
+    )
+    evict_shared: bool = Field(
+        default=True,
+        description="Evict auxiliary shared ONNX sessions (CN-HuBERT, Speaker Verification, RoBERTa).",
+    )
+    clear_reference_cache: bool = Field(
+        default=False,
+        description="Clear cached ReferenceAudio embeddings from RAM.",
+    )
+    clear_completed_tasks: bool = Field(
+        default=False,
+        description="Drop finished async task audio payloads from RAM.",
+    )
+
+
 @app.get("/v1/health", tags=["Health & System"])
 @app.get("/v1/status", tags=["Health & System"], dependencies=[Depends(verify_api_key)])
 def system_status_endpoint():
-    """Detailed commercial-grade health, CPU optimization, voice, and RTF diagnostics."""
+    """Detailed commercial-grade health, CPU optimization, memory telemetry, voice, and RTF diagnostics."""
     loaded_voices = sorted(model_manager.character_model_paths.keys())
+    resident_voices = model_manager.loaded_session_characters()
+    mem_stats = get_process_memory_mb()
     return {
         "status": "ok",
         "version": API_VERSION,
@@ -848,6 +924,17 @@ def system_status_endpoint():
             "ort_intra_threads_override": os.getenv("GENIE_ORT_INTRA_THREADS") or None,
             "ort_t2s_stage_threads_override": os.getenv("GENIE_ORT_T2S_STAGE_THREADS") or None,
         },
+        "memory": {
+            "profile": get_memory_profile(),
+            "rss_mb": mem_stats["rss_mb"],
+            "peak_rss_mb": mem_stats["peak_rss_mb"],
+            "cpu_mem_arena": should_use_cpu_mem_arena(),
+            "release_aux_models": should_release_aux_models(),
+            "idle_unload_seconds": get_idle_unload_seconds(),
+            "resident_voices": resident_voices,
+            "resident_voices_count": len(resident_voices),
+            "task_audio_cache_mb": round(task_manager.stored_audio_bytes() / 1048576.0, 2),
+        },
         "shared_models": {
             "cn_hubert_loaded": model_manager.cn_hubert is not None,
             "speaker_verification_loaded": model_manager.speaker_verification_model is not None,
@@ -857,10 +944,42 @@ def system_status_endpoint():
     }
 
 
+@app.post("/v1/system/trim", tags=["Health & System"], dependencies=[Depends(verify_api_key)])
+def trim_system_memory_endpoint(payload: Optional[TrimMemoryRequest] = None):
+    """Trigger GC + OS heap trim and optionally evict cached ONNX sessions to minimize resident RAM."""
+    req = payload or TrimMemoryRequest()
+    before = get_process_memory_mb()["rss_mb"]
+    with _tts_lock:
+        evicted = model_manager.evict_cached_sessions(
+            include_characters=req.evict_characters,
+            include_shared=req.evict_shared,
+        )
+        if req.clear_reference_cache:
+            ReferenceAudio.clear_cache()
+        task_bytes_freed = task_manager.trim_completed(clear_all=req.clear_completed_tasks)
+        os_trimmed = trim_process_memory()
+    after = get_process_memory_mb()["rss_mb"]
+    freed_mb = round(max(0.0, before - after), 1) if (before is not None and after is not None) else None
+    return {
+        "status": "ok",
+        "memory_profile": get_memory_profile(),
+        "rss_before_mb": before,
+        "rss_after_mb": after,
+        "freed_mb": freed_mb,
+        "os_heap_trimmed": os_trimmed,
+        "evicted_characters": evicted["evicted_characters"],
+        "evicted_shared": evicted["evicted_shared"],
+        "task_bytes_freed": task_bytes_freed,
+        "resident_voices": model_manager.loaded_session_characters(),
+    }
+
+
 @app.get("/v1/metrics", tags=["Health & System"], dependencies=[Depends(verify_api_key)])
 def metrics_endpoint():
     """Runtime TTS request counts, audio duration synthesized, and average RTF."""
-    return synthesis_engine.metrics.snapshot()
+    snap = synthesis_engine.metrics.snapshot()
+    snap["memory"] = get_process_memory_mb()
+    return snap
 
 
 # ---------------------------------------------------------------------------

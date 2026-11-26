@@ -19,13 +19,14 @@ def _use_symlinks() -> bool:
     return os.getenv("GENIE_NO_SYMLINKS", "").strip().lower() not in {"1", "true", "yes", "y"}
 
 
-def download_roberta_data(model_variant: str = "fp32") -> str:
+def download_roberta_data(model_variant: str | None = None) -> str:
     """下载仅用于中文韵律修复的可选 Chinese RoBERTa 资源。"""
-    model_file, allow_patterns = _resolve_roberta_download(model_variant)
+    resolved_variant = (model_variant or os.getenv("GENIE_ROBERTA_VARIANT", "fp32")).strip().lower()
+    model_file, allow_patterns = _resolve_roberta_download(resolved_variant)
     target_dir = os.path.join(GENIE_DATA_DIR, ROBERTA_DIRNAME)
 
     print(
-        f"Downloading Chinese RoBERTa ({model_variant}) to {target_dir}. "
+        f"Downloading Chinese RoBERTa ({resolved_variant}) to {target_dir}. "
         "This may take a while."
     )
     os.makedirs(target_dir, exist_ok=True)

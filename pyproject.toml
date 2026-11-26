@@ -34,10 +34,12 @@ dependencies = [
     "pyyaml", # YAML 解析
     "sounddevice", # 音频播放
     "pydantic", # 配置 / 数据模型
-    "huggingface_hub[hf_xet]", # HF Hub 支持 + xet
+    "huggingface_hub", # HF Hub 支持
     "fastapi", # Web API 框架
     "python-multipart", # Multipart 表单/参考音频上传支持
-    "uvicorn[standard]", # ASGI 服务器
+    "uvicorn", # ASGI 服务器
+    "websockets", # WebSocket 双向流式 TTS 支持
+    "httptools", # 高性能 HTTP 解析器
     # 日文 G2P
     "pyopenjtalk-plus", # 日语 G2P
     # 英文 G2P
@@ -55,6 +57,7 @@ dependencies = [
 
 [project.optional-dependencies]
 gui = ["PySide6"]
+xet = ["huggingface_hub[hf_xet]"]
 
 [project.scripts]
 genie-convert = "genie_tts.Converter.__main__:main"
