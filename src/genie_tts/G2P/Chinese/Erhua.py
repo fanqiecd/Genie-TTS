@@ -19,28 +19,29 @@ class ErhuaProcessor:
         }
 
     def merge_erhua(self, initials: List[str], finals: List[str], word: str, pos: str) -> Tuple[List[str], List[str]]:
-        # 1. 修正 er1 发音为 er2 (当'儿'在词尾且发音为er1时)
+        # 1. 长度校验 (处理如 "……" 等长度不一致的特殊符号情况)
+        if len(finals) != len(word) or len(initials) != len(word):
+            return initials, finals
+        # 2. 修正 er1 发音为 er2 (当'儿'在词尾且发音为er1时)
         for i, phn in enumerate(finals):
             if i == len(finals) - 1 and word[i] == "儿" and phn == "er1":
                 finals[i] = "er2"
-        # 2. 检查是否跳过儿化处理
+        # 3. 检查是否跳过儿化处理
         if word not in self.must_erhua and (word in self.not_erhua or pos in {"a", "j", "nr"}):
-            return initials, finals
-        # 3. 长度校验 (处理如 "……" 等长度不一致的特殊符号情况)
-        if len(finals) != len(word):
             return initials, finals
         # 4. 执行儿化合并逻辑 (与前一个字发同音)
         new_initials = []
         new_finals = []
         for i, phn in enumerate(finals):
             # 判断是否需要合并儿化音
-            # 条件: 是最后一个字 + 是"儿" + 发音是er2/er5 + 后两字不在非儿化表中 + 前面已有韵母
+            # 条件: 是最后一个字 + 是"儿" + 发音是er2/er5 + 后两字不在非儿化表中 + 前面已有非空韵母
             if (
                     i == len(finals) - 1
                     and word[i] == "儿"
                     and phn in {"er2", "er5"}
                     and word[-2:] not in self.not_erhua
                     and new_finals
+                    and new_finals[-1]
             ):
                 # 将 'er' 加上前一个字的声调
                 phn = "er" + new_finals[-1][-1]

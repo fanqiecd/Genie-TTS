@@ -5,9 +5,10 @@ from ..ModelManager import model_manager
 
 from onnxruntime import InferenceSession
 import os
+import weakref
 import numpy as np
 import soxr
-from typing import Optional, Dict
+from typing import Optional, Dict, Tuple
 
 
 class ReferenceAudio:
@@ -23,13 +24,13 @@ class ReferenceAudio:
                 instance.set_text(prompt_text, language=language)
             return instance
 
-        instance = super().__new__(cls)
-        cls._prompt_cache[cache_key] = instance
-        return instance
+        return super().__new__(cls)
 
     def __init__(self, prompt_wav: str, prompt_text: str, language: str):
         if hasattr(self, '_initialized'):
             return
+
+        cache_key = (prompt_wav, language)
 
         # 文本相关。
         self.text: str = prompt_text
@@ -39,25 +40,35 @@ class ReferenceAudio:
         self.set_text(prompt_text, language=language)
 
         # 音频相关。
-        self.audio_32k: Optional[np.ndarray] = load_audio(
+        audio_32k: Optional[np.ndarray] = load_audio(
             audio_path=prompt_wav,
             target_sampling_rate=32000
         )
+        if audio_32k is None or audio_32k.size == 0:
+            raise ValueError(f"Failed to load valid reference audio from '{prompt_wav}'.")
+        self.audio_32k: Optional[np.ndarray] = audio_32k
         self.audio_16k: np.ndarray = soxr.resample(self.audio_32k, 32000, 16000, quality='hq')
 
         self.audio_32k = np.expand_dims(self.audio_32k, axis=0)
         self.audio_16k = np.expand_dims(self.audio_16k, axis=0)  # 增加 Batch_Size 维度
 
         if not model_manager.cn_hubert:
-            model_manager.load_cn_hubert()
+            if not model_manager.load_cn_hubert():
+                raise RuntimeError("Failed to load CN_HuBERT model.")
         self.ssl_content: Optional[np.ndarray] = model_manager.cn_hubert.run(
             None, {'input_values': self.audio_16k}
         )[0]
 
         self.global_emb: Optional[np.ndarray] = None
         self.global_emb_advanced: Optional[np.ndarray] = None
+        self._global_emb_cache: "weakref.WeakKeyDictionary[InferenceSession, Tuple[np.ndarray, np.ndarray]]" = (
+            weakref.WeakKeyDictionary()
+        )
+        self._last_prompt_encoder_id: Optional[int] = None
 
         self._initialized = True
+        # 初始化全部成功后再写入缓存，避免异常留下半初始化的脏对象。
+        self.__class__._prompt_cache[cache_key] = self
 
     def set_text(self, prompt_text: str, language: str) -> None:
         self.text = prompt_text
@@ -70,11 +81,29 @@ class ReferenceAudio:
         cls._prompt_cache.clear()
 
     def update_global_emb(self, prompt_encoder: InferenceSession) -> None:
-        if self.global_emb is not None:
+        try:
+            cached = self._global_emb_cache.get(prompt_encoder)
+        except TypeError:
+            cached = (
+                (self.global_emb, self.global_emb_advanced)
+                if self._last_prompt_encoder_id == id(prompt_encoder) and self.global_emb is not None
+                else None
+            )
+
+        if cached is not None:
+            self.global_emb, self.global_emb_advanced = cached
             return
+
         if model_manager.load_sv_model():
             sv_emb = model_manager.speaker_verification_model.run(None, {'waveform': self.audio_16k})[0]
-            self.global_emb, self.global_emb_advanced = prompt_encoder.run(None, {
+            global_emb, global_emb_advanced = prompt_encoder.run(None, {
                 'ref_audio': self.audio_32k,
                 'sv_emb': sv_emb,
             })
+            self.global_emb = global_emb
+            self.global_emb_advanced = global_emb_advanced
+            self._last_prompt_encoder_id = id(prompt_encoder)
+            try:
+                self._global_emb_cache[prompt_encoder] = (global_emb, global_emb_advanced)
+            except TypeError:
+                pass

@@ -17,6 +17,14 @@ from onnxruntime import InferenceSession
 from tokenizers import Tokenizer
 
 from .Core.Resources import (HUBERT_MODEL_DIR, SV_MODEL, ROBERTA_MODEL_DIR)
+from .Core.ModelOptimizer import (
+    create_cpu_session_options,
+    fold_vits_weight_norm_proto,
+    get_t2s_precision,
+    inject_fp16_external_data_memmap,
+    open_fp16_memmap,
+    optimize_t2s_decoder_proto,
+)
 from .Utils.Utils import LRUCacheDict
 
 onnxruntime.set_default_logger_severity(3)
@@ -124,51 +132,53 @@ def load_session_with_fp16_conversion(
         onnx_path: str,
         fp16_bin_path: str,
         providers: List[str],
-        sess_options: Optional[onnxruntime.SessionOptions] = None
+        sess_options: Optional[onnxruntime.SessionOptions] = None,
+        role: str = "default",
+        fp16_memmap: Optional[np.ndarray] = None,
+        shared_weight_cache: Optional[Dict[str, Tuple[np.ndarray, ...]]] = None,
+        t2s_precision: Optional[str] = None,
 ) -> InferenceSession:
     """
-    通用函数：读取 ONNX 和 FP16 权重文件，在内存中将权重转换为 FP32，
-    注入到 ONNX 模型中并加载 InferenceSession，不产生临时文件。
+    读取 ONNX 和 FP16 权重文件，通过 memmap 流式转换并在内存中执行 CPU 图优化/量化，
+    注入权重后直接创建 InferenceSession，不产生临时文件。
     """
     if not os.path.exists(onnx_path):
         raise FileNotFoundError(f"ONNX Model not found: {onnx_path}")
-    if not os.path.exists(fp16_bin_path):
+    if fp16_memmap is None and not os.path.exists(fp16_bin_path):
         raise FileNotFoundError(f"FP16 Weight file not found: {fp16_bin_path}")
 
+    if sess_options is None:
+        sess_options = create_cpu_session_options(role=role)
+
     model_proto = onnx.load(onnx_path, load_external_data=False)
-    fp16_data = np.fromfile(fp16_bin_path, dtype=np.float16)
-    fp32_data = fp16_data.astype(np.float32)
-    fp32_bytes = fp32_data.tobytes()
+    fp16_arr = fp16_memmap if fp16_memmap is not None else open_fp16_memmap(fp16_bin_path)
 
-    # 遍历并修补模型中的 External Data Initializers
-    for tensor in model_proto.graph.initializer:
-        # 检查该 Tensor 是否使用外部数据
-        if tensor.data_location == onnx.TensorProto.EXTERNAL:
-            offset = 0
-            length = 0
-            # 解析外部数据信息
-            for entry in tensor.external_data:
-                if entry.key == 'offset':
-                    offset = int(entry.value)
-                elif entry.key == 'length':
-                    length = int(entry.value)
-
-            if offset + length > len(fp32_bytes):
-                logger.warning(
-                    f"Tensor {tensor.name} requested a data range that exceeds the size of the provided bin file. "
-                    f"Offset: {offset}, Length: {length}, Buffer: {len(fp32_bytes)}"
-                )
-                continue
-
-            tensor_data = fp32_bytes[offset: offset + length]
-            tensor.raw_data = tensor_data
-
-            del tensor.external_data[:]
-            tensor.data_location = onnx.TensorProto.DEFAULT
+    if role == "t2s_stage":
+        model_proto, _ = optimize_t2s_decoder_proto(
+            model_proto,
+            fp16_arr=fp16_arr,
+            is_stage=True,
+            precision=t2s_precision,
+            shared_weight_cache=shared_weight_cache,
+        )
+    elif role == "t2s_first":
+        model_proto, _ = optimize_t2s_decoder_proto(
+            model_proto,
+            fp16_arr=fp16_arr,
+            is_stage=False,
+            precision=t2s_precision,
+            shared_weight_cache=shared_weight_cache,
+        )
+    elif role == "vits":
+        model_proto, _ = fold_vits_weight_norm_proto(model_proto, fp16_arr=fp16_arr)
+    else:
+        inject_fp16_external_data_memmap(model_proto, fp16_arr)
 
     try:
+        serialized = model_proto.SerializeToString()
+        del model_proto
         session = InferenceSession(
-            model_proto.SerializeToString(),
+            serialized,
             providers=providers,
             sess_options=sess_options
         )
@@ -211,6 +221,7 @@ class ModelManager:
             self.roberta_model = onnxruntime.InferenceSession(
                 model_path,
                 providers=self.providers,
+                sess_options=create_cpu_session_options(role="roberta"),
             )
             self.roberta_tokenizer = Tokenizer.from_file(tokenizer_path)
             logger.info("Successfully loaded RoBERTa model from %s", model_path)
@@ -229,6 +240,7 @@ class ModelManager:
             self.speaker_verification_model = onnxruntime.InferenceSession(
                 model_path,
                 providers=self.providers,
+                sess_options=create_cpu_session_options(role="sv"),
             )
             logger.info(f"Successfully loaded Speaker Verification model.")
             return True
@@ -243,17 +255,21 @@ class ModelManager:
         if self.cn_hubert is not None:
             return True
         try:
-            # Hubert 也应用内存转换逻辑
+            sess_options = create_cpu_session_options(role="hubert")
+            # Hubert 也应用 memmap 流式转换逻辑
             if model_path == GSVModelFile.HUBERT_MODEL and os.path.exists(GSVModelFile.HUBERT_MODEL_WEIGHT_FP16):
                 self.cn_hubert = load_session_with_fp16_conversion(
                     model_path,
                     GSVModelFile.HUBERT_MODEL_WEIGHT_FP16,
-                    self.providers
+                    self.providers,
+                    sess_options=sess_options,
+                    role="hubert",
                 )
             else:
                 self.cn_hubert = onnxruntime.InferenceSession(
                     model_path,
                     providers=self.providers,
+                    sess_options=sess_options,
                 )
             logger.info("Successfully loaded CN_HuBERT model.")
             return True
@@ -274,7 +290,8 @@ class ModelManager:
                                       model_map.get(GSVModelFile.T2S_FIRST_STAGE_DECODER_FP16)
             t2s_stage_decoder = model_map.get(GSVModelFile.T2S_STAGE_DECODER_FP32) or \
                                 model_map.get(GSVModelFile.T2S_STAGE_DECODER_FP16)
-            prompt_encoder_path = os.path.join(self.character_model_paths[character_name], GSVModelFile.PROMPT_ENCODER)
+            model_dir = self.character_model_paths.get(character_name, '')
+            prompt_encoder_path = os.path.join(model_dir, GSVModelFile.PROMPT_ENCODER) if model_dir else None
 
             return GSVModel(
                 LANGUAGE=language,
@@ -290,7 +307,8 @@ class ModelManager:
             if self.load_character(character_name, model_dir, language=language):
                 return self.get(character_name)
             else:
-                del self.character_model_paths[character_name]
+                self.character_model_paths.pop(character_name, None)
+                self.character_to_language.pop(character_name, None)
                 return None
         return None
 
@@ -308,18 +326,31 @@ class ModelManager:
         加载角色模型，如果需要，在内存中动态转换 FP16 权重。
         """
         character_name = character_name.lower()
+        normalized_model_dir = os.path.normpath(model_dir)
         if character_name in self.character_to_model:
-            _ = self.character_to_model[character_name]
-            return True
+            existing_dir = self.character_model_paths.get(character_name)
+            if existing_dir and os.path.normpath(existing_dir) == normalized_model_dir:
+                _ = self.character_to_model[character_name]
+                self.character_to_language[character_name] = language
+                return True
+            del self.character_to_model[character_name]
+            gc.collect()
 
         model_dict: Dict[str, Optional[InferenceSession]] = {}
 
-        # 定义 ONNX 文件到 FP16 Bin 文件的映射关系
+        # 定义 ONNX 文件到角色类型及 FP16 Bin 文件的映射关系
         onnx_to_fp16_map = {
             GSVModelFile.T2S_FIRST_STAGE_DECODER_FP32: GSVModelFile.T2S_DECODER_WEIGHT_FP16,
             GSVModelFile.T2S_STAGE_DECODER_FP32: GSVModelFile.T2S_DECODER_WEIGHT_FP16,
             GSVModelFile.VITS_FP32: GSVModelFile.VITS_WEIGHT_FP16,
             GSVModelFile.PROMPT_ENCODER: GSVModelFile.PROMPT_ENCODER_WEIGHT_FP16
+        }
+        onnx_to_role_map = {
+            GSVModelFile.T2S_ENCODER_FP32: "encoder",
+            GSVModelFile.T2S_FIRST_STAGE_DECODER_FP32: "t2s_first",
+            GSVModelFile.T2S_STAGE_DECODER_FP32: "t2s_stage",
+            GSVModelFile.VITS_FP32: "vits",
+            GSVModelFile.PROMPT_ENCODER: "prompt_encoder",
         }
 
         # 确定需要加载的模型列表
@@ -327,26 +358,37 @@ class ModelManager:
             GSVModelFile.T2S_ENCODER_FP32,
             GSVModelFile.VITS_FP32,
             GSVModelFile.PROMPT_ENCODER,
+            GSVModelFile.T2S_FIRST_STAGE_DECODER_FP32,
+            GSVModelFile.T2S_STAGE_DECODER_FP32,
         ]
 
-        fp32_decoders = [GSVModelFile.T2S_FIRST_STAGE_DECODER_FP32, GSVModelFile.T2S_STAGE_DECODER_FP32]
-        model_files_to_load.extend(fp32_decoders)
+        # 两个 T2S 解码器共享同一份 t2s_shared_fp16.bin：仅打开一次 memmap 并复用量化/转置权重
+        t2s_shared_bin = os.path.join(model_dir, GSVModelFile.T2S_DECODER_WEIGHT_FP16)
+        t2s_memmap: Optional[np.ndarray] = open_fp16_memmap(t2s_shared_bin) if os.path.exists(t2s_shared_bin) else None
+        t2s_weight_cache: Dict[str, Tuple[np.ndarray, ...]] = {}
+        t2s_precision = get_t2s_precision()
 
         try:
             for model_file in model_files_to_load:
                 model_path = os.path.normpath(os.path.join(model_dir, model_file))
-
-                # 设置 Session Options
-                sess_options = onnxruntime.SessionOptions()
-                sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL
+                role = onnx_to_role_map.get(model_file, "default")
+                sess_options = create_cpu_session_options(role=role)
 
                 if os.path.exists(model_path):
                     fp16_bin_name = onnx_to_fp16_map.get(model_file)
                     fp16_bin_path = os.path.join(model_dir, fp16_bin_name) if fp16_bin_name else None
 
                     if fp16_bin_path and os.path.exists(fp16_bin_path):
+                        is_t2s = role in {"t2s_first", "t2s_stage"}
                         model_dict[model_file] = load_session_with_fp16_conversion(
-                            model_path, fp16_bin_path, self.providers, sess_options
+                            model_path,
+                            fp16_bin_path,
+                            self.providers,
+                            sess_options=sess_options,
+                            role=role,
+                            fp16_memmap=t2s_memmap if is_t2s else None,
+                            shared_weight_cache=t2s_weight_cache if is_t2s else None,
+                            t2s_precision=t2s_precision if is_t2s else None,
                         )
                     else:
                         model_dict[model_file] = onnxruntime.InferenceSession(
@@ -364,7 +406,8 @@ class ModelManager:
             logger.info(
                 f"Character {character_name.capitalize()} loaded successfully.\n"
                 f"- Model Path: {model_dir}\n"
-                f"- Model Type: {'V2ProPlus' if is_v2pp else 'V2'}"
+                f"- Model Type: {'V2ProPlus' if is_v2pp else 'V2'}\n"
+                f"- T2S CPU Mode: {t2s_precision}"
             )
 
             self.character_to_model[character_name] = model_dict
@@ -378,16 +421,24 @@ class ModelManager:
                 f"Details: {e}"
             )
             return False
+        finally:
+            t2s_weight_cache.clear()
+            del t2s_memmap
 
     def remove_all_character(self) -> None:
         self.character_to_model.clear()
+        self.character_to_language.clear()
+        self.character_model_paths.clear()
         gc.collect()
 
     def remove_character(self, character_name: str) -> None:
         character_name = character_name.lower()
-        if character_name in self.character_to_model:
-            del self.character_to_model[character_name]
+        removed_model = self.character_to_model.pop(character_name, None) is not None
+        removed_lang = self.character_to_language.pop(character_name, None) is not None
+        removed_path = self.character_model_paths.pop(character_name, None) is not None
+        if removed_model:
             gc.collect()
+        if removed_model or removed_lang or removed_path:
             logger.info(f"Character {character_name.capitalize()} removed successfully.")
 
 

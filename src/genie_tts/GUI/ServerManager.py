@@ -36,6 +36,12 @@ class InferenceWorker(QThread):
 
             elif self.mode == 'tts':
                 gsv_model = model_manager.get(self.req['character_name'])
+                if gsv_model is None:
+                    self.finished.emit(False, f"角色模型 '{self.req['character_name']}' 未加载或加载失败", None)
+                    return
+                if context.current_prompt_audio is None:
+                    self.finished.emit(False, "未设置有效的参考音频", None)
+                    return
                 tts_client.stop_event.clear()
                 audio_chunk = tts_client.tts(
                     text=self.req['text'],
@@ -47,7 +53,14 @@ class InferenceWorker(QThread):
                     prompt_encoder=gsv_model.PROMPT_ENCODER,
                     language=gsv_model.LANGUAGE,
                 )
-                audio_chunk = audio_chunk.squeeze()
+                if audio_chunk is None:
+                    return_data = {
+                        "sample_rate": 32000,
+                        "audio_list": [],
+                    }
+                    self.finished.emit(True, "推理完成（空音频）", return_data)
+                    return
+                audio_chunk = audio_chunk.reshape(-1)
                 try:
                     return_data = {
                         "sample_rate": 32000,

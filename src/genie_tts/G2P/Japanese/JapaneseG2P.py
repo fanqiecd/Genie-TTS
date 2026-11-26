@@ -66,7 +66,10 @@ class JapaneseG2P:
         labels = pyopenjtalk.make_label(pyopenjtalk.run_frontend(text))
         phones = []
         for n, lab_curr in enumerate(labels):
-            p3 = re.search(r"-(.*?)\+", lab_curr).group(1)
+            match = re.search(r"-(.*?)\+", lab_curr)
+            if match is None:
+                continue
+            p3 = match.group(1)
             if p3 in "AEIOU":
                 p3 = p3.lower()
 

@@ -197,6 +197,7 @@ class KoreanG2P:
         spelledout = []
         for i, digit in enumerate(num):
             i = len(num) - i - 1
+            name = ""
             if sino:
                 if i == 0:
                     name = digit2name.get(digit, "")

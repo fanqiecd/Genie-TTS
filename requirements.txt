@@ -12,6 +12,7 @@ pyyaml
 pydantic
 huggingface_hub[hf_xet]
 fastapi
+python-multipart
 uvicorn[standard]
 
 # 日文 G2P
@@ -29,4 +30,5 @@ jieba_fast
 jamo
 ko_pron
 g2pk2
-eunjeon
+eunjeon; sys_platform == 'win32'
+python-mecab-ko; sys_platform != 'win32'

@@ -217,7 +217,9 @@ class TTSWidget(QWidget):
         # 参考音频组
         group_ref = QGroupBox("参考音频")
         layout_ref = QFormLayout()
-        self.file_ref_audio = FileSelectorWidget("ref_audio", FileSelectionMode.FILE, "Audio (*.wav *.mp3)")
+        self.file_ref_audio = FileSelectorWidget(
+            "ref_audio", FileSelectionMode.FILE, "Audio (*.wav *.mp3 *.flac *.ogg *.aiff *.aif)"
+        )
         self.input_ref_text = QLineEdit()
         self.input_ref_text.setPlaceholderText("请输入参考音频对应的文本...")
         btn_play_ref = QPushButton("▶️")
@@ -251,7 +253,7 @@ class TTSWidget(QWidget):
         self.combo_mode.addItems(["串行推理"])
         self.combo_mode.setEnabled(False)
         self.combo_lang = MyComboBox()
-        self.combo_lang.addItems(["Chinese", "English", "Japanese"])
+        self.combo_lang.addItems(["Chinese", "English", "Japanese", "Hybrid-Chinese-English", "Korean"])
         layout_infer.addRow("推理设备:\n(重启生效)", self.combo_device)
         layout_infer.addRow("推理需求:", self.combo_quality)
         layout_infer.addRow("分句方式:", self.combo_split)
@@ -561,7 +563,7 @@ class TTSWidget(QWidget):
         worker.start()
         self.current_worker = worker
 
-    @Slot(bool, str, object, int, object, object, object)
+    @Slot(bool, str, object, int, object, object)
     def _on_serial_step_finished(
             self,
             success: bool,

@@ -36,6 +36,7 @@ dependencies = [
     "pydantic", # 配置 / 数据模型
     "huggingface_hub[hf_xet]", # HF Hub 支持 + xet
     "fastapi", # Web API 框架
+    "python-multipart", # Multipart 表单/参考音频上传支持
     "uvicorn[standard]", # ASGI 服务器
     # 日文 G2P
     "pyopenjtalk-plus", # 日语 G2P
@@ -48,11 +49,16 @@ dependencies = [
     "jamo",
     "ko_pron",
     "g2pk2",
-    "eunjeon"
+    "eunjeon; sys_platform == 'win32'",
+    "python-mecab-ko; sys_platform != 'win32'",
 ]
 
 [project.optional-dependencies]
 gui = ["PySide6"]
+
+[project.scripts]
+genie-convert = "genie_tts.Converter.__main__:main"
+genie-server = "genie_tts.Server:main"
 
 
 [project.urls]

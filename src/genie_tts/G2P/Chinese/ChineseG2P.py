@@ -86,6 +86,8 @@ class ChineseG2P:
 
     def _pinyin_to_opencpop_phones(self, c: str, v: str) -> List[str]:
         """将声母韵母转换为 Opencpop 格式的音素"""
+        if not v:
+            raise KeyError(f"Empty final for initial '{c}'")
         # 提取声调
         v_without_tone = v[:-1]
         tone = v[-1]
@@ -138,7 +140,7 @@ class ChineseG2P:
                 sub_initials = []
                 sub_finals = []
                 for pinyin in word_pinyins:
-                    if pinyin[0].isalpha():
+                    if pinyin and pinyin[0].isalpha():
                         sub_initials.append(to_initials(pinyin))
                         sub_finals.append(to_finals_tone3(pinyin, neutral_tone_with_five=True))
                     else:
@@ -156,17 +158,21 @@ class ChineseG2P:
             for c, v in zip(initials, finals):
                 if c == v:
                     # 标点符号逻辑
-                    all_phones.append(c)
-                    all_word2ph.append(1)
+                    if c in symbols_v2:
+                        all_phones.append(c)
+                        all_word2ph.append(1)
+                    else:
+                        all_word2ph.append(0)
                 else:
                     # 正常拼音转换逻辑
                     try:
                         phone_pair = self._pinyin_to_opencpop_phones(c, v)
-                        all_phones.extend(phone_pair)
-                        all_word2ph.append(len(phone_pair))
+                        valid_phones = [ph for ph in phone_pair if ph in symbols_v2]
+                        all_phones.extend(valid_phones)
+                        all_word2ph.append(len(valid_phones))
                     except KeyError:
-                        # 遇到未知的拼音组合，记录错误或跳过
-                        continue
+                        # 遇到未知的拼音组合，记录 0 以保持 word2ph 与字符序列对齐
+                        all_word2ph.append(0)
 
         return all_phones, all_word2ph
 
@@ -174,7 +180,6 @@ class ChineseG2P:
         normalized_text = self.normalize_text(text)
         # print(normalized_text)
         phones, word2ph = self.g2p(normalized_text)
-        phones = [ph for ph in phones if ph in symbols_v2]
         phones_ids = [symbol_to_id_v2[ph] for ph in phones]
         return normalized_text, phones, phones_ids, word2ph
 

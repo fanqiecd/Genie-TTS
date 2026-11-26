@@ -164,38 +164,75 @@ print("🎉 Audio generation complete!")
 
 ---
 
-## 🔧 模型转换
+## 🔧 模型转换（零 PyTorch 依赖 · 支持 v2 / v2Pro / v2ProPlus 与 HuggingFace 仓库直转）
 
-要将原始 GPT-SoVITS 模型转换为 GENIE 格式，请确保已安装 `torch`：
+内置转换工具采用**纯 Python/NumPy 延迟解析器**，无需安装 PyTorch 即可直接转换标准 GPT-SoVITS **v2、v2Pro、v2ProPlus** 的 `.ckpt`/`.pth`/`.safetensors` 权重（包括 FP16 导出权重、Lightning `state_dict`、原始训练 `G_*.pth` 以及嵌套 `s1/`+`s2/` 多轮仓库如 `Moear/AzurLane-GPT-SoVITS-v2ProPlus`），并自动通过权重张量结构识别架构、校验 `SHA256SUMS` 与外部权重偏移：
 
-```bash
-pip install torch
-```
-
-使用内置的转换工具：
-
-> **提示：** `convert_to_onnx` 目前支持 V2 和 V2ProPlus 模型。
+### 1. 直接转换 HuggingFace 仓库（推荐，仅按需下载选定的单组权重）
 
 ```python
 import genie_tts as genie
 
-genie.convert_to_onnx(
-    torch_pth_path=r"<YOUR .PTH MODEL FILE>",  # 替换为您的 .pth 文件
-    torch_ckpt_path=r"<YOUR .CKPT CHECKPOINT FILE>",  # 替换为您的 .ckpt 文件
-    output_dir=r"<ONNX MODEL OUTPUT DIRECTORY>"  # 保存 ONNX 模型的目录
+# 预览仓库内所有可用 .ckpt / .pth 及推荐配对（不下载权重）
+info = genie.list_hf_checkpoints("https://huggingface.co/Moear/AzurLane-GPT-SoVITS-v2ProPlus")
+
+# 直接拉取并转换（例如挑选中文推荐的第 14 轮 GPT 搭配共享第 8 轮 SoVITS）
+genie.convert_from_huggingface(
+    "https://huggingface.co/Moear/AzurLane-GPT-SoVITS-v2ProPlus",
+    output_dir=r"./CharacterModels/azurlane_zh",
+    ckpt_filter="e14",   # 日语可改为 "e12"
 )
 ```
 
----
-
-## 🌐 启动 FastAPI 服务
-
-GENIE 包含一个轻量级的 FastAPI 服务器：
+### 2. 转换本地单文件对或嵌套目录
 
 ```python
 import genie_tts as genie
 
-# 启动服务
+# 方式 A：指定本地 .ckpt 与 .pth
+genie.convert_to_onnx(
+    torch_pth_path=r"<YOUR .PTH MODEL FILE>",
+    torch_ckpt_path=r"<YOUR .CKPT CHECKPOINT FILE>",
+    output_dir=r"<ONNX MODEL OUTPUT DIRECTORY>",
+)
+
+# 方式 B：自动递归扫描本地目录（兼容 all-characters/s1 + s2 等嵌套布局）
+genie.convert_directory(
+    source_dir=r"./AzurLane-GPT-SoVITS-v2ProPlus",
+    output_dir=r"./CharacterModels/azurlane_jp",
+    ckpt_filter="e12",
+)
+```
+
+### 3. 命令行工具（`genie-convert` / `python -m genie_tts.Converter`）
+
+```bash
+# 查看 HuggingFace 仓库内所有可选权重
+python -m genie_tts.Converter --hf https://huggingface.co/Moear/AzurLane-GPT-SoVITS-v2ProPlus --list
+
+# 按筛选条件直接下载并转换，同时执行 ONNX Runtime 加载校验
+python -m genie_tts.Converter \
+  --hf https://huggingface.co/Moear/AzurLane-GPT-SoVITS-v2ProPlus \
+  --ckpt-filter e14 \
+  --output ./CharacterModels/azurlane_zh \
+  --verify-ort
+
+# 检查本地权重架构（无需加载全部权重入内存）
+python -m genie_tts.Converter --inspect ./model.pth
+```
+
+> 亦可直接通过 FastAPI `POST /v1/convert`（支持传入 `hf_repo` 与 `load_as_voice` 实现转换后热加载）或 `GET /v1/convert/hf` 远程调用。仅极早期 PyTorch < 1.6 非 ZIP 格式权重才需回退安装 `torch`。
+
+---
+
+## 🌐 启动 FastAPI 商业级语音服务
+
+GENIE 内置开箱即用的 FastAPI TTS 服务，提供 **OpenAI 兼容接口**、**多格式音频编码**（`mp3`/`wav`/`opus`/`ogg`/`flac`/`pcm`）、**HTTP / WebSocket 双向流式合成**、**参考音频在线上传与多情感预设**、**多角色批量/对话合成**、**长文本异步任务队列** 以及 **内置 Web Playground**（`http://127.0.0.1:8000/`）与 Swagger 文档（`/docs`）：
+
+```python
+import genie_tts as genie
+
+# 启动服务（也可直接运行 `python -m genie_tts.Server`）
 genie.start_server(
     host="0.0.0.0",  # 主机地址
     port=8000,  # 端口
@@ -203,8 +240,88 @@ genie.start_server(
 )
 ```
 
-> 关于请求格式和 API 详情，请参阅我们的 [API 服务教程](./Tutorial/English/API%20Server%20Tutorial.py)。
+### 主要 API 一览
 
+| 类别 | 端点 | 说明 |
+| :--- | :--- | :--- |
+| **OpenAI 兼容** | `POST /v1/audio/speech` · `GET /v1/models` | 直接兼容 OpenAI Python/JS SDK、OpenWebUI、LobeChat、Dify、SillyTavern 等，支持 `mp3`/`wav`/`opus`/`ogg`/`flac`/`pcm`、语速 `speed`（WSOLA 变调保持）、`voice:preset` 情感切换与 `stream=true` |
+| **标准/流式合成** | `POST /v1/tts` · `GET /v1/tts` | 支持二进制流或 JSON+Base64 返回、采样率重采样、句间停顿 `pause_ms`、响度归一化，以及浏览器 `<audio src="/v1/tts?voice=mika&text=...&format=mp3">` 直连 |
+| **实时 WebSocket** | `WS /v1/tts/ws` | 面向 LLM 语音对话代理的双向流式输入输出（自动按句切分并实时回传音频帧） |
+| **批量/多角色对话** | `POST /v1/tts/batch` | 批量合成或跨角色拼接单轨音频，支持返回逐句毫秒级时间戳 |
+| **长文本异步任务** | `POST /v1/tasks/tts` · `GET /v1/tasks/{id}` · `GET /v1/tasks/{id}/audio` | 提交长文本后台合成（`202 Accepted`）、轮询进度、下载成品音频或取消任务 |
+| **音色与参考音频** | `GET/POST/DELETE /v1/voices` · `/v1/voices/{id}/references[/upload]` | 查询/加载/卸载音色，支持 Base64 或 `multipart/form-data` 在线上传参考音频并管理多情感预设 |
+| **可观测性与调试** | `GET /` · `GET /docs` · `GET /v1/status` · `GET /v1/metrics` | 内置零依赖 Web 试听台、Swagger 文档、CPU 优化状态与平均 RTF 指标 |
+
+### OpenAI SDK 零改动接入示例
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="your-key-or-empty")
+with client.audio.speech.with_streaming_response.create(
+    model="genie-tts",
+    voice="mika",  # 或 "mika:happy" 指定情感预设
+    input="你好！欢迎使用 Genie-TTS 语音合成服务。",
+    response_format="mp3",
+    speed=1.0,
+) as response:
+    response.stream_to_file("output.mp3")
+```
+
+> 可通过环境变量 `GENIE_API_KEY`（或逗号分隔的 `GENIE_API_KEYS`）开启鉴权（支持 `Authorization: Bearer`、`X-API-Key` 或 `?api_key=`）。原有 `/load_character`、`/set_reference_audio`、`/tts` 等旧版端点全部保留兼容，详情亦可参阅 [API 服务教程](./Tutorial/English/API%20Server%20Tutorial.py)。
+
+
+---
+
+## 🐳 Docker 部署
+
+Genie-TTS 提供多阶段构建的 CPU `Dockerfile` 与 `docker-compose.yml`，支持 `linux/amd64` 与 `linux/arm64` 架构，完整支持中、英、日、韩四语种推理。
+
+### 快速启动
+
+```bash
+# 1.（可选）复制环境变量模板并按需修改镜像源与参数
+cp .env.example .env
+
+# 2. 构建并后台启动 FastAPI 服务
+docker compose up -d --build
+
+# 3. 检查服务健康状态
+curl http://127.0.0.1:8000/health
+```
+
+> **中国大陆网络环境：** 在执行 `docker compose up -d --build` 前，取消 `.env` 中 `APT_MIRROR`、`PIP_INDEX_URL` 和 `HF_ENDPOINT=https://hf-mirror.com` 的注释即可自动使用国内镜像加速构建与模型下载。
+
+### 使用预设角色快速测试
+
+```bash
+# 加载预设角色（可选 mika / feibi / thirtyseven）
+curl -X POST http://127.0.0.1:8000/load_predefined_character \
+  -H "Content-Type: application/json" \
+  -d '{"character_name": "mika"}'
+
+# 合成语音并保存到挂载目录 ./Output/demo.wav
+curl -X POST http://127.0.0.1:8000/tts \
+  -H "Content-Type: application/json" \
+  -d '{"character_name": "mika", "text": "どうしようかな……やっぱりやりたいかも……！", "save_path": "/app/Output/demo.wav"}' \
+  --output /dev/null
+```
+
+### 挂载目录与常用环境变量
+
+| 挂载目录 / 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `./GenieData:/app/GenieData` | 首次启动自动下载 | 基础模型与 G2P 资源目录（含可选中文 RoBERTa） |
+| `./CharacterModels:/app/CharacterModels` | 空 | 自定义或预设角色 ONNX 模型目录 |
+| `./ReferenceAudios:/app/ReferenceAudios` | 空 | 参考音频目录（支持 `.wav`/`.mp3`/`.flac`/`.ogg`/`.aiff`） |
+| `./Output:/app/Output` | 空 | `/tts` 传入 `save_path` 时的输出目录 |
+| `GENIE_AUTO_DOWNLOAD` | `1` | 挂载目录为空时自动下载 `GenieData` |
+| `GENIE_DOWNLOAD_ROBERTA` | `1` | 是否顺带下载中文 RoBERTa（非中文场景可设为 `0` 跳过约 1.2GB 下载） |
+| `GENIE_PRELOAD_CHARACTERS` | *(空)* | 启动时自动预加载的预设角色列表，逗号分隔（如 `mika,feibi`） |
+| `GENIE_T2S_PRECISION` | `int8` | T2S CPU 优化模式：`int8`（默认，融合 Transformer + `DynamicQuantizeMatMul`，推理提速约 2x、T2S 权重内存减少约 4x）、`fp32`（无损融合）或 `raw` |
+| `GENIE_FOLD_VITS_WEIGHT_NORM` | `1` | 加载时无损预折叠 VITS `weight_norm` 权重（`1`/`0`） |
+| `GENIE_ORT_INTRA_THREADS` / `GENIE_ORT_T2S_STAGE_THREADS` | *(自动)* | 可选 ONNX Runtime 线程数覆写（默认按物理核心数分角色自动调优） |
+| `HF_ENDPOINT` | `https://huggingface.co` | HuggingFace 地址（国内可设为 `https://hf-mirror.com`） |
 
 ---
 
@@ -221,7 +338,7 @@ genie.start_server(
 
 * [x] **📦 简易部署**
 
-    * [ ] 发布 **官方 Docker 镜像**。
+    * [x] 提供 **Docker 部署方案**（`Dockerfile` 与 `docker-compose.yml`）。
     * [x] 提供开箱即用的 **Windows 整合包**。
 
 ---

@@ -35,7 +35,7 @@ from .PredefinedCharacter import download_chara, CHARA_LANG, CHARA_ALIAS_MAP
 
 # A module-level private dictionary to store reference audio configurations.
 _reference_audios: Dict[str, dict] = {}
-SUPPORTED_AUDIO_EXTS = {'.wav', '.flac', '.ogg', '.aiff', '.aif'}
+SUPPORTED_AUDIO_EXTS = {'.wav', '.mp3', '.flac', '.ogg', '.aiff', '.aif'}
 
 
 def check_onnx_model_dir(onnx_model_dir: Union[str, os.PathLike]) -> None:
@@ -119,11 +119,13 @@ def load_character(
         ensure_exists(English_G2P_DIR, "English_G2P_DIR")
 
     model_path: str = os.fspath(onnx_model_dir)
-    model_manager.load_character(
+    loaded = model_manager.load_character(
         character_name=character_name,
         model_dir=model_path,
         language=language,
     )
+    if not loaded:
+        raise RuntimeError(f"Failed to load character '{character_name}' from '{model_path}'.")
 
 
 def unload_character(
@@ -135,9 +137,14 @@ def unload_character(
     Args:
         character_name (str): The name of the character to unload.
     """
+    character_key = character_name.lower()
     model_manager.remove_character(
-        character_name=character_name,
+        character_name=character_key,
     )
+    _reference_audios.pop(character_key, None)
+    if context.current_speaker.lower() == character_key:
+        context.current_speaker = ''
+        context.current_prompt_audio = None
 
 
 def set_reference_audio(
@@ -162,13 +169,21 @@ def set_reference_audio(
     # 检查文件后缀是否支持
     ext = os.path.splitext(audio_path)[1].lower()
     if ext not in SUPPORTED_AUDIO_EXTS:
-        logger.error(
-            f"Audio format '{ext}' is not supported. Only the following formats are supported: {SUPPORTED_AUDIO_EXTS}"
+        msg = (
+            f"Audio format '{ext}' is not supported. "
+            f"Only the following formats are supported: {sorted(SUPPORTED_AUDIO_EXTS)}"
         )
-        return
+        logger.error(msg)
+        raise ValueError(msg)
 
+    if not os.path.isfile(audio_path):
+        msg = f"Reference audio file not found: '{audio_path}'"
+        logger.error(msg)
+        raise FileNotFoundError(msg)
+
+    character_key = character_name.lower()
     if language is None:
-        gsv_model = model_manager.get(character_name)
+        gsv_model = model_manager.get(character_key)
         if gsv_model:
             language = gsv_model.LANGUAGE
         else:
@@ -177,17 +192,17 @@ def set_reference_audio(
     if language not in ['Japanese', 'English', 'Chinese', 'Hybrid-Chinese-English', 'Korean']:
         raise ValueError('Unknown language')
 
-    _reference_audios[character_name] = {
-        'audio_path': audio_path,
-        'audio_text': audio_text,
-        'language': language,
-    }
-    # print(_reference_audios[character_name])
-    context.current_prompt_audio = ReferenceAudio(
+    prompt_audio = ReferenceAudio(
         prompt_wav=audio_path,
         prompt_text=audio_text,
         language=language,
     )
+    _reference_audios[character_key] = {
+        'audio_path': audio_path,
+        'audio_text': audio_text,
+        'language': language,
+    }
+    context.current_prompt_audio = prompt_audio
 
 
 async def tts_async(
@@ -216,7 +231,8 @@ async def tts_async(
     Raises:
         ValueError: If 'set_reference_audio' has not been called for the character.
     """
-    if character_name not in _reference_audios:
+    character_key = character_name.lower()
+    if character_key not in _reference_audios:
         raise ValueError("Please call 'set_reference_audio' first to set the reference audio.")
 
     if save_path:
@@ -235,12 +251,14 @@ async def tts_async(
         loop.call_soon_threadsafe(stream_queue.put_nowait, c)
 
     # 设置 TTS 上下文
-    context.current_speaker = character_name
-    context.current_prompt_audio = ReferenceAudio(
-        prompt_wav=_reference_audios[character_name]['audio_path'],
-        prompt_text=_reference_audios[character_name]['audio_text'],
-        language=_reference_audios[character_name]['language'],
+    ref_cfg = _reference_audios[character_key]
+    prompt_audio = ReferenceAudio(
+        prompt_wav=ref_cfg['audio_path'],
+        prompt_text=ref_cfg['audio_text'],
+        language=ref_cfg['language'],
     )
+    context.current_speaker = character_key
+    context.current_prompt_audio = prompt_audio
 
     # 3. 使用新的回调接口启动 TTS 会话
     tts_player.start_session(
@@ -248,6 +266,8 @@ async def tts_async(
         split=split_sentence,
         save_path=save_path,
         chunk_callback=tts_chunk_callback,
+        speaker=character_key,
+        prompt_audio=prompt_audio,
     )
 
     # 馈送文本并通知会话结束
@@ -282,7 +302,8 @@ def tts(
         split_sentence (bool, optional): If True, splits the text into sentences for synthesis.
         save_path (str | PathLike | None, optional): If provided, saves the generated audio to this file path. Defaults to None.
     """
-    if character_name not in _reference_audios:
+    character_key = character_name.lower()
+    if character_key not in _reference_audios:
         logger.error("Please call 'set_reference_audio' first to set the reference audio.")
         return
 
@@ -292,17 +313,21 @@ def tts(
         if parent_dir:
             os.makedirs(parent_dir, exist_ok=True)
 
-    context.current_speaker = character_name
-    context.current_prompt_audio = ReferenceAudio(
-        prompt_wav=_reference_audios[character_name]['audio_path'],
-        prompt_text=_reference_audios[character_name]['audio_text'],
-        language=_reference_audios[character_name]['language'],
+    ref_cfg = _reference_audios[character_key]
+    prompt_audio = ReferenceAudio(
+        prompt_wav=ref_cfg['audio_path'],
+        prompt_text=ref_cfg['audio_text'],
+        language=ref_cfg['language'],
     )
+    context.current_speaker = character_key
+    context.current_prompt_audio = prompt_audio
 
     tts_player.start_session(
         play=play,
         split=split_sentence,
         save_path=save_path,
+        speaker=character_key,
+        prompt_audio=prompt_audio,
     )
     tts_player.feed(text)
     tts_player.end_session()
@@ -327,34 +352,110 @@ def convert_to_onnx(
         torch_ckpt_path: Union[str, PathLike],
         torch_pth_path: Union[str, PathLike],
         output_dir: Union[str, PathLike],
-) -> None:
+        *,
+        model_type: str = "auto",
+        verify: bool = True,
+        verify_ort: bool = False,
+) -> Dict:
     """
-    Converts PyTorch model checkpoints to the ONNX format.
+    Converts GPT-SoVITS checkpoints (v2, v2Pro, v2ProPlus) to Genie ONNX format.
 
-    This function requires PyTorch to be installed.
-
-    Args:
-        torch_ckpt_path (str | PathLike): The path to the T2S model (.ckpt) file.
-        torch_pth_path (str | PathLike): The path to the VITS model (.pth) file.
-        output_dir (str | PathLike): The directory where the ONNX models will be saved.
+    Standard PyTorch ZIP (`.ckpt`/`.pth`) and `.safetensors` checkpoints are converted
+    directly in pure Python/NumPy without requiring PyTorch to be installed.
     """
-    try:
-        import torch
-    except ImportError:
-        logger.error("❌ PyTorch is not installed. Please run `pip install torch` first.")
-        return
-
     from .Converter.Converter import convert
 
-    torch_ckpt_path = os.fspath(torch_ckpt_path)
-    torch_pth_path = os.fspath(torch_pth_path)
-    output_dir = os.fspath(output_dir)
-
-    convert(
-        torch_pth_path=torch_pth_path,
-        torch_ckpt_path=torch_ckpt_path,
-        output_dir=output_dir,
+    return convert(
+        torch_ckpt_path=os.fspath(torch_ckpt_path),
+        torch_pth_path=os.fspath(torch_pth_path),
+        output_dir=os.fspath(output_dir),
+        model_type=model_type,
+        verify=verify,
+        verify_ort=verify_ort,
     )
+
+
+def convert_directory(
+        source_dir: Union[str, PathLike],
+        output_dir: Union[str, PathLike],
+        *,
+        ckpt_filter: Optional[str] = None,
+        pth_filter: Optional[str] = None,
+        recursive: bool = True,
+        model_type: str = "auto",
+        verify: bool = True,
+        verify_ort: bool = False,
+) -> Dict:
+    """Recursively discover `.ckpt` + `.pth` inside `source_dir` (e.g. `s1/` + `s2/`) and convert to Genie ONNX."""
+    from .Converter.Converter import convert_directory as _convert_directory
+
+    return _convert_directory(
+        source_dir=os.fspath(source_dir),
+        output_dir=os.fspath(output_dir),
+        ckpt_filter=ckpt_filter,
+        pth_filter=pth_filter,
+        recursive=recursive,
+        model_type=model_type,
+        verify=verify,
+        verify_ort=verify_ort,
+    )
+
+
+def convert_from_huggingface(
+        repo_id_or_url: str,
+        output_dir: Union[str, PathLike],
+        *,
+        ckpt_filter: Optional[str] = None,
+        pth_filter: Optional[str] = None,
+        revision: Optional[str] = None,
+        token: Optional[str] = None,
+        cache_dir: Optional[str] = None,
+        model_type: str = "auto",
+        verify: bool = True,
+        verify_ort: bool = False,
+        verify_checksum: bool = True,
+) -> Dict:
+    """Download a selected `.ckpt` + `.pth` pair from a HuggingFace repo/URL and convert to Genie ONNX."""
+    from .Converter.Converter import convert_from_huggingface as _convert_from_hf
+
+    return _convert_from_hf(
+        repo_id_or_url=repo_id_or_url,
+        output_dir=os.fspath(output_dir),
+        ckpt_filter=ckpt_filter,
+        pth_filter=pth_filter,
+        revision=revision,
+        token=token,
+        cache_dir=cache_dir,
+        model_type=model_type,
+        verify=verify,
+        verify_ort=verify_ort,
+        verify_checksum=verify_checksum,
+    )
+
+
+def inspect_checkpoint(
+        pth_path: Union[str, PathLike],
+        ckpt_path: Optional[Union[str, PathLike]] = None,
+) -> Dict:
+    """Inspect a SoVITS `.pth` (and optional GPT `.ckpt`) architecture without loading weights into RAM."""
+    from .Converter.Converter import inspect_checkpoint as _inspect_checkpoint
+
+    return _inspect_checkpoint(
+        pth_path=os.fspath(pth_path),
+        ckpt_path=os.fspath(ckpt_path) if ckpt_path is not None else None,
+    )
+
+
+def list_hf_checkpoints(
+        repo_id_or_url: str,
+        *,
+        revision: Optional[str] = None,
+        token: Optional[str] = None,
+) -> Dict:
+    """List available `.ckpt`/`.pth` files and candidate pairs in a HuggingFace repository."""
+    from .Converter.Converter import list_hf_checkpoints as _list_hf
+
+    return _list_hf(repo_id_or_url=repo_id_or_url, revision=revision, token=token)
 
 
 def clear_reference_audio_cache() -> None:
@@ -362,6 +463,7 @@ def clear_reference_audio_cache() -> None:
     Clears the cache of reference audio data.
     """
     ReferenceAudio.clear_cache()
+    context.current_prompt_audio = None
 
 
 def load_predefined_character(character_name: str) -> None:
@@ -375,24 +477,28 @@ def load_predefined_character(character_name: str) -> None:
     character_name = CHARA_ALIAS_MAP[character_name]
 
     save_path = download_chara(character_name)
-    model_manager.load_character(
+    loaded = model_manager.load_character(
         character_name=character_name,
         model_dir=os.path.join(save_path, 'tts_models'),
         language=CHARA_LANG[character_name],
     )
+    if not loaded:
+        raise RuntimeError(f"Failed to load predefined character '{character_name}'.")
 
     with open(os.path.join(save_path, "prompt_wav.json"), "r", encoding="utf-8") as f:
         prompt_wav_dict: Dict[str, Dict[str, str]] = json.load(f)
 
     audio_text = prompt_wav_dict["Normal"]["text"]
     audio_path = os.path.join(save_path, "prompt_wav", prompt_wav_dict["Normal"]["wav"])
+    prompt_audio = ReferenceAudio(
+        prompt_wav=audio_path,
+        prompt_text=audio_text,
+        language=CHARA_LANG[character_name],
+    )
     _reference_audios[character_name] = {
         'audio_path': audio_path,
         'audio_text': audio_text,
         'language': CHARA_LANG[character_name],
     }
-    context.current_prompt_audio = ReferenceAudio(
-        prompt_wav=audio_path,
-        prompt_text=audio_text,
-        language=CHARA_LANG[character_name],
-    )
+    context.current_speaker = character_name
+    context.current_prompt_audio = prompt_audio

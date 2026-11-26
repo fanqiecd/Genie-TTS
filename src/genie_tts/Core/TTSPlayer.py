@@ -44,12 +44,14 @@ class TTSPlayer:
         self._current_save_path: Optional[str] = None
         self._session_audio_chunks: List[np.ndarray] = []
         self._split: bool = False
+        self._session_speaker: str = ''
+        self._session_prompt_audio = None
 
         self._chunk_callback: Optional[Callable[[Optional[bytes]], None]] = None
 
     @staticmethod
     def _preprocess_for_playback(audio_float: np.ndarray) -> bytes:
-        audio_int16 = (audio_float.squeeze() * 32767).astype(np.int16)
+        audio_int16 = (audio_float.reshape(-1) * 32767).astype(np.int16)
         return audio_int16.tobytes()
 
     def _tts_worker_loop(self):
@@ -62,11 +64,13 @@ class TTSPlayer:
             except queue.Empty:
                 continue
 
-            try:
-                if sentence is STREAM_END:
+            if sentence is STREAM_END:
+                try:
                     if self._current_save_path and self._session_audio_chunks:
                         self._save_session_audio()
-
+                except Exception as e:
+                    logger.error(f"Error while finalizing TTS session: {e}", exc_info=True)
+                finally:
                     # 在TTS工作线程完成时，通过回调发送结束信号
                     if self._chunk_callback:
                         self._chunk_callback(None)
@@ -76,17 +80,20 @@ class TTSPlayer:
                         self._audio_queue.put(AUDIO_STREAM_END)
 
                     self._tts_done_event.set()
-                    continue
+                continue
 
-                gsv_model = model_manager.get(context.current_speaker)
-                if not gsv_model or not context.current_prompt_audio:
+            try:
+                speaker = self._session_speaker or context.current_speaker
+                prompt_audio = self._session_prompt_audio or context.current_prompt_audio
+                gsv_model = model_manager.get(speaker)
+                if not gsv_model or not prompt_audio:
                     logger.error("Missing model or reference audio.")
                     continue
 
                 tts_client.stop_event.clear()
                 audio_chunk = tts_client.tts(
                     text=sentence,
-                    prompt_audio=context.current_prompt_audio,
+                    prompt_audio=prompt_audio,
                     encoder=gsv_model.T2S_ENCODER,
                     first_stage_decoder=gsv_model.T2S_FIRST_STAGE_DECODER,
                     stage_decoder=gsv_model.T2S_STAGE_DECODER,
@@ -107,11 +114,9 @@ class TTSPlayer:
                         self._chunk_callback(audio_data)
 
             except Exception as e:
-                logger.error(f"A critical error occurred while processing the TTS task: {e}", exc_info=True)
-                # 发生错误时，也要确保发送结束信号
-                if self._chunk_callback:
-                    self._chunk_callback(None)
-                self._tts_done_event.set()
+                # 单句异常不应提前向流式回调发送 None 或提前触发完成事件，
+                # 让队列中剩余句子与最终 STREAM_END 正常完成会话收尾，避免异步流提前中断或播放死锁。
+                logger.error(f"An error occurred while processing a TTS sentence: {e}", exc_info=True)
 
     def _playback_worker_loop(self):
         try:
@@ -127,7 +132,7 @@ class TTSPlayer:
                         if audio_chunk is AUDIO_STREAM_END:
                             self._playback_done_event.set()
                             continue
-                        stream.write(audio_chunk.squeeze())
+                        stream.write(audio_chunk.reshape(-1))
                     except queue.Empty:
                         continue
                     except Exception as e:
@@ -148,7 +153,10 @@ class TTSPlayer:
 
     def _save_session_audio(self):
         try:
-            full_audio = np.concatenate(self._session_audio_chunks, axis=0)
+            full_audio = np.concatenate(
+                [np.asarray(chunk, dtype=np.float32).reshape(-1) for chunk in self._session_audio_chunks],
+                axis=0,
+            )
             with wave.open(self._current_save_path, 'wb') as wf:
                 wf.setnchannels(self.channels)
                 wf.setsampwidth(self.bytes_per_sample)
@@ -166,7 +174,9 @@ class TTSPlayer:
             play: bool = False,
             split: bool = False,
             save_path: Optional[str] = None,
-            chunk_callback: Optional[Callable[[Optional[bytes]], None]] = None
+            chunk_callback: Optional[Callable[[Optional[bytes]], None]] = None,
+            speaker: Optional[str] = None,
+            prompt_audio=None,
     ):
         with self._api_lock:
             self._tts_done_event.clear()
@@ -189,6 +199,8 @@ class TTSPlayer:
             self._split = split
             self._current_save_path = save_path
             self._session_audio_chunks = []
+            self._session_speaker = speaker if speaker is not None else context.current_speaker
+            self._session_prompt_audio = prompt_audio if prompt_audio is not None else context.current_prompt_audio
 
     def feed(self, text_chunk: str):
         with self._api_lock:

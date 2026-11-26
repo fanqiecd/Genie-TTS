@@ -75,7 +75,11 @@ class ToneSandhi:
             "花花草草", "留得", "耕地", "想想", "熙熙", "攘攘", "卵子", "死死", "冉冉", "恳恳",
             "佼佼", "吵吵", "打打", "考考", "整整", "莘莘", "落地", "算子", "家家户户", "青青",
         }
-        self.punc = "：，；。？！“”‘’':,;.?!"
+        self.punc = "：，；。？！“”‘’':,;.?!…-"
+
+    @staticmethod
+    def _set_tone(final: str, tone: str) -> str:
+        return (final[:-1] + tone) if final else final
 
     # the meaning of jieba pos tag: https://blog.csdn.net/weixin_44174352/article/details/113731041
     # e.g.
@@ -83,88 +87,105 @@ class ToneSandhi:
     # pos: "s"
     # finals: ['ia1', 'i3']
     def _neural_sandhi(self, word: str, pos: str, finals: List[str]) -> List[str]:
+        if not word or not finals or len(finals) != len(word):
+            return finals
+
         # reduplication words for n. and v. e.g. 奶奶, 试试, 旺旺
         for j, item in enumerate(word):
             if (
                     j - 1 >= 0
                     and item == word[j - 1]
-                    and pos[0] in {"n", "v", "a"}
+                    and pos[:1] in {"n", "v", "a"}
                     and word not in self.must_not_neural_tone_words
             ):
-                finals[j] = finals[j][:-1] + "5"
+                finals[j] = self._set_tone(finals[j], "5")
         ge_idx = word.find("个")
         if len(word) >= 1 and word[-1] in "吧呢哈啊呐噻嘛吖嗨呐哦哒额滴哩哟喽啰耶喔诶":
-            finals[-1] = finals[-1][:-1] + "5"
+            finals[-1] = self._set_tone(finals[-1], "5")
         elif len(word) >= 1 and word[-1] in "的地得":
-            finals[-1] = finals[-1][:-1] + "5"
+            finals[-1] = self._set_tone(finals[-1], "5")
         # e.g. 走了, 看着, 去过
         elif len(word) == 1 and word in "了着过" and pos in {"ul", "uz", "ug"}:
-            finals[-1] = finals[-1][:-1] + "5"
+            finals[-1] = self._set_tone(finals[-1], "5")
         elif len(word) > 1 and word[-1] in "们子" and pos in {"r", "n"} and word not in self.must_not_neural_tone_words:
-            finals[-1] = finals[-1][:-1] + "5"
+            finals[-1] = self._set_tone(finals[-1], "5")
         # e.g. 桌上, 地下, 家里
         elif len(word) > 1 and word[-1] in "上下里" and pos in {"s", "l", "f"}:
-            finals[-1] = finals[-1][:-1] + "5"
+            finals[-1] = self._set_tone(finals[-1], "5")
         # e.g. 上来, 下去
         elif len(word) > 1 and word[-1] in "来去" and word[-2] in "上下进出回过起开":
-            finals[-1] = finals[-1][:-1] + "5"
+            finals[-1] = self._set_tone(finals[-1], "5")
         # 个做量词
         elif (
                 ge_idx >= 1 and (word[ge_idx - 1].isnumeric() or word[ge_idx - 1] in "几有两半多各整每做是")
         ) or word == "个":
-            finals[ge_idx] = finals[ge_idx][:-1] + "5"
+            finals[ge_idx] = self._set_tone(finals[ge_idx], "5")
         else:
             if word in self.must_neural_tone_words or word[-2:] in self.must_neural_tone_words:
-                finals[-1] = finals[-1][:-1] + "5"
+                finals[-1] = self._set_tone(finals[-1], "5")
 
         word_list = self._split_word(word)
         finals_list = [finals[: len(word_list[0])], finals[len(word_list[0]):]]
-        for i, word in enumerate(word_list):
+        for i, sub_word in enumerate(word_list):
             # conventional neural in Chinese
-            if word in self.must_neural_tone_words or word[-2:] in self.must_neural_tone_words:
-                finals_list[i][-1] = finals_list[i][-1][:-1] + "5"
+            if (
+                    sub_word
+                    and finals_list[i]
+                    and (sub_word in self.must_neural_tone_words or sub_word[-2:] in self.must_neural_tone_words)
+            ):
+                finals_list[i][-1] = self._set_tone(finals_list[i][-1], "5")
         finals = sum(finals_list, [])
         return finals
 
     @staticmethod
     def _bu_sandhi(word: str, finals: List[str]) -> List[str]:
+        if not word or not finals or len(finals) != len(word):
+            return finals
+
         # e.g. 看不懂
         if len(word) == 3 and word[1] == "不":
-            finals[1] = finals[1][:-1] + "5"
+            finals[1] = ToneSandhi._set_tone(finals[1], "5")
         else:
             for i, char in enumerate(word):
                 # "不" before tone4 should be bu2, e.g. 不怕
-                if char == "不" and i + 1 < len(word) and finals[i + 1][-1] == "4":
-                    finals[i] = finals[i][:-1] + "2"
+                if char == "不" and i + 1 < len(word) and finals[i + 1][-1:] == "4":
+                    finals[i] = ToneSandhi._set_tone(finals[i], "2")
         return finals
 
     def _yi_sandhi(self, word: str, finals: List[str]) -> List[str]:
+        if not word or not finals or len(finals) != len(word):
+            return finals
+
         # "一" in number sequences, e.g. 一零零, 二一零
         if word.find("一") != -1 and all([item.isnumeric() for item in word if item != "一"]):
             return finals
         # "一" between reduplication words should be yi5, e.g. 看一看
         elif len(word) == 3 and word[1] == "一" and word[0] == word[-1]:
-            finals[1] = finals[1][:-1] + "5"
+            finals[1] = self._set_tone(finals[1], "5")
         # when "一" is ordinal word, it should be yi1
         elif word.startswith("第一"):
-            finals[1] = finals[1][:-1] + "1"
+            finals[1] = self._set_tone(finals[1], "1")
         else:
             for i, char in enumerate(word):
                 if char == "一" and i + 1 < len(word):
                     # "一" before tone4 should be yi2, e.g. 一段
-                    if finals[i + 1][-1] == "4":
-                        finals[i] = finals[i][:-1] + "2"
+                    if finals[i + 1][-1:] == "4":
+                        finals[i] = self._set_tone(finals[i], "2")
                     # "一" before non-tone4 should be yi4, e.g. 一天
                     else:
                         # "一" 后面如果是标点，还读一声
                         if word[i + 1] not in self.punc:
-                            finals[i] = finals[i][:-1] + "4"
+                            finals[i] = self._set_tone(finals[i], "4")
         return finals
 
     @staticmethod
     def _split_word(word: str) -> List[str]:
+        if not word:
+            return ["", ""]
         word_list = jieba.cut_for_search(word)
         word_list = sorted(word_list, key=lambda i: len(i), reverse=False)
+        if not word_list:
+            return [word, ""]
         first_subword = word_list[0]
         first_begin_idx = word.find(first_subword)
         if first_begin_idx == 0:
@@ -176,33 +197,38 @@ class ToneSandhi:
         return new_word_list
 
     def _three_sandhi(self, word: str, finals: List[str]) -> List[str]:
+        if not word or not finals or len(finals) != len(word):
+            return finals
+
         if len(word) == 2 and self._all_tone_three(finals):
-            finals[0] = finals[0][:-1] + "2"
+            finals[0] = self._set_tone(finals[0], "2")
         elif len(word) == 3:
             word_list = self._split_word(word)
             if self._all_tone_three(finals):
                 #  disyllabic + monosyllabic, e.g. 蒙古/包
                 if len(word_list[0]) == 2:
-                    finals[0] = finals[0][:-1] + "2"
-                    finals[1] = finals[1][:-1] + "2"
+                    finals[0] = self._set_tone(finals[0], "2")
+                    finals[1] = self._set_tone(finals[1], "2")
                 #  monosyllabic + disyllabic, e.g. 纸/老虎
                 elif len(word_list[0]) == 1:
-                    finals[1] = finals[1][:-1] + "2"
+                    finals[1] = self._set_tone(finals[1], "2")
             else:
                 finals_list = [finals[: len(word_list[0])], finals[len(word_list[0]):]]
                 if len(finals_list) == 2:
                     for i, sub in enumerate(finals_list):
                         # e.g. 所有/人
                         if self._all_tone_three(sub) and len(sub) == 2:
-                            finals_list[i][0] = finals_list[i][0][:-1] + "2"
+                            finals_list[i][0] = self._set_tone(finals_list[i][0], "2")
                         # e.g. 好/喜欢
                         elif (
                                 i == 1
+                                and sub
+                                and finals_list[0]
                                 and not self._all_tone_three(sub)
-                                and finals_list[i][0][-1] == "3"
-                                and finals_list[0][-1][-1] == "3"
+                                and finals_list[i][0][-1:] == "3"
+                                and finals_list[0][-1][-1:] == "3"
                         ):
-                            finals_list[0][-1] = finals_list[0][-1][:-1] + "2"
+                            finals_list[0][-1] = self._set_tone(finals_list[0][-1], "2")
                         finals = sum(finals_list, [])
         # split idiom into two words whose length is 2
         elif len(word) == 4:
@@ -210,15 +236,15 @@ class ToneSandhi:
             finals = []
             for sub in finals_list:
                 if self._all_tone_three(sub):
-                    sub[0] = sub[0][:-1] + "2"
+                    sub[0] = self._set_tone(sub[0], "2")
                 finals += sub
 
         return finals
 
     @staticmethod
     def _all_tone_three(finals: List[str]) -> bool:
-        # 增加 len(x) > 0 的判断，防止空字符串导致崩溃
-        return all(len(x) > 0 and x[-1] == "3" for x in finals)
+        # 增加非空与 len(x) > 0 的判断，防止空列表误判或空字符串导致崩溃
+        return bool(finals) and all(len(x) > 0 and x[-1] == "3" for x in finals)
 
     @staticmethod
     def _merge_bu(seg: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
@@ -303,8 +329,10 @@ class ToneSandhi:
         for i, (word, pos) in enumerate(seg):
             if (
                     i - 1 >= 0
-                    and sub_finals_list[i - 1][-1][-1] == "3"
-                    and sub_finals_list[i][0][-1] == "3"
+                    and sub_finals_list[i - 1]
+                    and sub_finals_list[i]
+                    and sub_finals_list[i - 1][-1][-1:] == "3"
+                    and sub_finals_list[i][0][-1:] == "3"
                     and not merge_last[i - 1]
             ):
                 # if the last word is reduplication, not merge, because reduplication need to be _neural_sandhi

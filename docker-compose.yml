@@ -1,0 +1,52 @@
+services:
+  genie-tts:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        PYTHON_VERSION: ${PYTHON_VERSION:-3.12}
+        APT_MIRROR: ${APT_MIRROR:-}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+        INSTALL_TORCH: ${INSTALL_TORCH:-false}
+    image: genie-tts:latest
+    container_name: genie-tts
+    restart: unless-stopped
+    ports:
+      - "${GENIE_HOST_PORT:-8000}:8000"
+    environment:
+      GENIE_HOST: "0.0.0.0"
+      GENIE_PORT: "8000"
+      GENIE_WORKERS: "${GENIE_WORKERS:-1}"
+      GENIE_DATA_DIR: "/app/GenieData"
+      GENIE_CHARACTER_MODELS_DIR: "/app/CharacterModels"
+      GENIE_REFERENCE_AUDIOS_DIR: "/app/ReferenceAudios"
+      GENIE_AUTO_DOWNLOAD: "${GENIE_AUTO_DOWNLOAD:-1}"
+      GENIE_DOWNLOAD_ROBERTA: "${GENIE_DOWNLOAD_ROBERTA:-1}"
+      GENIE_NO_SYMLINKS: "${GENIE_NO_SYMLINKS:-1}"
+      GENIE_PRELOAD_CHARACTERS: "${GENIE_PRELOAD_CHARACTERS:-}"
+      GENIE_AUTO_LOAD_PREDEFINED: "${GENIE_AUTO_LOAD_PREDEFINED:-0}"
+      GENIE_DEFAULT_VOICE: "${GENIE_DEFAULT_VOICE:-}"
+      GENIE_API_KEY: "${GENIE_API_KEY:-}"
+      GENIE_CORS_ORIGINS: "${GENIE_CORS_ORIGINS:-*}"
+      Max_Cached_Character_Models: "${Max_Cached_Character_Models:-3}"
+      Max_Cached_Reference_Audio: "${Max_Cached_Reference_Audio:-10}"
+      GENIE_T2S_PRECISION: "${GENIE_T2S_PRECISION:-int8}"
+      GENIE_FOLD_VITS_WEIGHT_NORM: "${GENIE_FOLD_VITS_WEIGHT_NORM:-1}"
+      HF_ENDPOINT: "${HF_ENDPOINT:-https://huggingface.co}"
+      HF_HOME: "/app/hf_cache"
+      # Uncomment to override automatic physical-core thread tuning:
+      # GENIE_ORT_INTRA_THREADS: "8"
+      # GENIE_ORT_T2S_STAGE_THREADS: "4"
+      # OMP_NUM_THREADS: "4"
+    volumes:
+      - ./GenieData:/app/GenieData
+      - ./CharacterModels:/app/CharacterModels
+      - ./ReferenceAudios:/app/ReferenceAudios
+      - ./Output:/app/Output
+      - ./.hf_cache:/app/hf_cache
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 120s
+      retries: 3

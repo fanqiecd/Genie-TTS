@@ -1,128 +1,133 @@
-import torch
-import onnx
+from __future__ import annotations
+
+from collections import OrderedDict
 import json
 import os
-from collections import OrderedDict
+from typing import Any, Dict, Mapping, Optional, Tuple
 
-from ..load_state_dict import load_sovits_model
+import numpy as np
+import onnx
+
+from ..load_state_dict import (
+    extract_sovits_state_dict,
+    open_checkpoint,
+    resolve_sovits_tensor,
+    tensor_shape,
+    tensor_to_numpy,
+)
 
 
 class PromptEncoderConverter:
-    """
-    一个转换器，用于从 PyTorch 模型创建：
-    1. 一个用于分发的半精度 (fp16) .bin 权重文件。
-    2. 一个与全精度 (fp32) 布局兼容的 ONNX 模型。
-    3. 一个可以将 fp16 .bin 文件还原为 fp32 .bin 的工具函数。
-    """
+    """Converter creating `prompt_encoder_fp16.bin` and relinked `prompt_encoder_fp32.onnx` (v2Pro & v2ProPlus)."""
 
-    def __init__(self,
-                 torch_pth_path: str,
-                 prompt_encoder_onnx_path: str,
-                 key_list_file: str,
-                 output_dir: str,
-                 cache_dir: str,
-                 ):
+    def __init__(
+        self,
+        torch_pth_path: str,
+        prompt_encoder_onnx_path: str,
+        key_list_file: str,
+        output_dir: str,
+        cache_dir: Optional[str] = None,
+        pth_state_dict: Optional[Mapping[str, Any]] = None,
+    ) -> None:
         self.torch_pth_path: str = torch_pth_path
         self.vits_onnx_path: str = prompt_encoder_onnx_path
         self.key_list_file: str = key_list_file
         self.output_dir: str = output_dir
-        self.cache_dir: str = cache_dir
-        # 定义输出文件路径
+        self.cache_dir: Optional[str] = cache_dir
+        self._pth_state_dict = pth_state_dict
+
         self.fp16_bin_path: str = os.path.join(self.output_dir, "prompt_encoder_fp16.bin")
-        self.index_table_path: str = os.path.join(self.cache_dir, "prompt_encoder_weights_index_fp32.json")
+        self.index_table_path: Optional[str] = (
+            os.path.join(self.cache_dir, "prompt_encoder_weights_index_fp32.json") if self.cache_dir else None
+        )
         self.relinked_fp32_onnx_path: str = os.path.join(self.output_dir, "prompt_encoder_fp32.onnx")
         self.reconstructed_fp32_bin_path: str = os.path.join(self.output_dir, "prompt_encoder_fp32.bin")
 
-        # 确保输出目录存在
-        os.makedirs(self.cache_dir, exist_ok=True)
+        if self.cache_dir:
+            os.makedirs(self.cache_dir, exist_ok=True)
         os.makedirs(self.output_dir, exist_ok=True)
 
         if not os.path.exists(self.key_list_file):
-            raise FileNotFoundError(f"错误: Key 列表文件未找到! 路径: {self.key_list_file}")
+            raise FileNotFoundError(f"Key list file not found! Path: {self.key_list_file}")
 
-    def step1_create_fp16_bin_and_fp32_index(self):
-        """
-        (1) 创建一个半精度 (fp16) 的 .bin 文件，但生成一个
-            描述全精度 (fp32) 布局的索引表。
-        """
-        # 加载 key 列表
-        with open(self.key_list_file, 'r') as f:
-            onnx_keys = [line.strip() for line in f.readlines()]
+        self._index_table: Optional["OrderedDict[str, Dict[str, int]]"] = None
+        self._tensor_shapes: Dict[str, Tuple[int, ...]] = {}
 
-        # 加载 PyTorch 模型权重
-        torch_state_dict = load_sovits_model(self.torch_pth_path)['weight']
-
-        index_table = OrderedDict()
-        # 这个偏移量将按照 fp32 的大小进行累加
+    def _write_fp16_bin(self, onnx_keys: list[str], torch_state_dict: Mapping[str, Any]) -> None:
+        index_table: "OrderedDict[str, Dict[str, int]]" = OrderedDict()
         current_fp32_offset = 0
 
-        with open(self.fp16_bin_path, 'wb') as f_bin:
+        with open(self.fp16_bin_path, "wb") as f_bin:
             for onnx_key in onnx_keys:
-                torch_key = onnx_key[len("vq_model."):] if onnx_key.startswith("vq_model.") else onnx_key
-
-                torch_tensor = torch_state_dict.get(torch_key)
+                torch_tensor = resolve_sovits_tensor(torch_state_dict, onnx_key)
                 if torch_tensor is None:
-                    raise ValueError(f"❌ 严重错误: 在 PyTorch 权重中找不到 Key '{torch_key}'")
-
-                # 转换为 fp16 并写入文件
-                torch_tensor_fp16 = torch_tensor.to(torch.float16)
-                numpy_array_fp16 = torch_tensor_fp16.cpu().numpy()
+                    raise ValueError(
+                        f"Critical error: PromptEncoder weight key for '{onnx_key}' not found in '{self.torch_pth_path}'."
+                    )
+                self._tensor_shapes[onnx_key] = tensor_shape(torch_tensor)
+                numpy_array_fp16 = tensor_to_numpy(torch_tensor, dtype=np.float16)
                 tensor_bytes_fp16 = numpy_array_fp16.tobytes()
                 f_bin.write(tensor_bytes_fp16)
-
-                # 关键步骤：计算并记录 fp32 的长度和偏移量
-                # 一个 fp32 = 4 字节, 一个 fp16 = 2 字节。所以 fp32 长度是 fp16 的两倍。
                 tensor_length_fp32 = len(tensor_bytes_fp16) * 2
-
                 index_table[onnx_key] = {
-                    'offset': current_fp32_offset,
-                    'length': tensor_length_fp32
+                    "offset": current_fp32_offset,
+                    "length": tensor_length_fp32,
                 }
-
-                # 偏移量也按照 fp32 的长度进行累加
                 current_fp32_offset += tensor_length_fp32
 
-        # 保存描述 fp32 布局的索引表
-        with open(self.index_table_path, 'w') as f_json:
-            json.dump(index_table, f_json, indent=4)  # type: ignore
+        self._index_table = index_table
+        if self.index_table_path:
+            with open(self.index_table_path, "w", encoding="utf-8") as f_json:
+                json.dump(index_table, f_json, indent=4)
 
-    def step2_relink_onnx_for_fp32(self):
-        """
-        (2) 根据 fp32 索引表，修改 ONNX 模型，使其链接到一个
-            未来的、全精度的 .bin 文件。
-        """
-        # 加载描述 fp32 布局的索引表
-        with open(self.index_table_path, 'r') as f:
-            index_table = json.load(f)
+    def step1_create_fp16_bin_and_fp32_index(self) -> None:
+        with open(self.key_list_file, "r", encoding="utf-8") as f:
+            onnx_keys = [line.strip() for line in f if line.strip()]
 
-        # 加载 ONNX 模型结构
+        if self._pth_state_dict is not None:
+            self._write_fp16_bin(onnx_keys, self._pth_state_dict)
+        else:
+            with open_checkpoint(self.torch_pth_path) as arc:
+                pth_sd = extract_sovits_state_dict(arc.payload)
+                self._write_fp16_bin(onnx_keys, pth_sd)
+
+    def step2_relink_onnx_for_fp32(self) -> None:
+        index_table = self._index_table
+        if index_table is None:
+            if not self.index_table_path or not os.path.exists(self.index_table_path):
+                raise FileNotFoundError(
+                    f"Stage 2 requires an index table; run step1 first or provide '{self.index_table_path}'."
+                )
+            with open(self.index_table_path, "r", encoding="utf-8") as f:
+                index_table = json.load(f)
+
         model = onnx.load_model(self.vits_onnx_path, load_external_data=False)
-
-        # 这个 ONNX 模型将要链接的 .bin 文件名
         reconstructed_bin_filename = os.path.basename(self.reconstructed_fp32_bin_path)
 
         for tensor in model.graph.initializer:
             if tensor.name in index_table:
-                tensor.ClearField('raw_data')
+                actual_shape = self._tensor_shapes.get(tensor.name)
+                expected_shape = tuple(int(d) for d in tensor.dims)
+                if actual_shape is not None and actual_shape != expected_shape:
+                    raise ValueError(
+                        f"Shape mismatch for PromptEncoder weight '{tensor.name}': "
+                        f"checkpoint has {actual_shape}, ONNX template expects {expected_shape}."
+                    )
+                tensor.ClearField("raw_data")
                 tensor.data_location = onnx.TensorProto.EXTERNAL
                 info = index_table[tensor.name]
-
                 del tensor.external_data[:]
-
-                keys = ["location", "offset", "length"]
-                values = [reconstructed_bin_filename, str(info['offset']), str(info['length'])]
-
-                for k, v in zip(keys, values):
+                for k, v in (
+                    ("location", reconstructed_bin_filename),
+                    ("offset", str(info["offset"])),
+                    ("length", str(info["length"])),
+                ):
                     entry = tensor.external_data.add()
                     entry.key = k
                     entry.value = v
 
-        # 保存修改后的、链接到 fp32 权重的 ONNX 模型
         onnx.save(model, self.relinked_fp32_onnx_path)
 
-    def run_full_process(self):
-        """
-        按顺序执行核心的转换步骤 (1 和 2)。
-        """
+    def run_full_process(self) -> None:
         self.step1_create_fp16_bin_and_fp32_index()
         self.step2_relink_onnx_for_fp32()

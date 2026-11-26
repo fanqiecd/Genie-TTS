@@ -38,12 +38,15 @@ def _expand_roberta_output(text_bert: np.ndarray, word2ph: list[int], num_phones
     if text_bert.shape[0] == len(word2ph) + 2:
         text_bert = text_bert[1:-1]
 
+    if num_phones == 0:
+        return np.zeros((0, BERT_FEATURE_DIM), dtype=np.float32)
+
     if text_bert.shape[0] == len(word2ph):
         repeated = [
             np.repeat(text_bert[idx: idx + 1], repeats=count, axis=0)
             for idx, count in enumerate(word2ph)
         ]
-        expanded = np.concatenate(repeated, axis=0)
+        expanded = np.concatenate(repeated, axis=0) if repeated else np.zeros((0, BERT_FEATURE_DIM), dtype=np.float32)
         if expanded.shape[0] != num_phones:
             raise ValueError(
                 f"Expanded RoBERTa features to {expanded.shape[0]} phones, expected {num_phones}"
@@ -100,8 +103,12 @@ def get_phones_and_bert(prompt_text: str, language: str = 'japanese') -> Tuple[n
 
         for chunk in split:
             phones_seq, text_bert = _get_phones_and_bert_pure_lang(chunk['content'], chunk['language'])
-            list_phones.append(phones_seq)
-            list_berts.append(text_bert)
+            if phones_seq.shape[1] > 0:
+                list_phones.append(phones_seq)
+                list_berts.append(text_bert)
+
+        if not list_phones:
+            return np.zeros((1, 0), dtype=np.int64), np.zeros((0, BERT_FEATURE_DIM), dtype=np.float32)
 
         phones_seq = np.concatenate(list_phones, axis=1)
         text_bert = np.concatenate(list_berts, axis=0)
@@ -120,7 +127,7 @@ def _get_phones_and_bert_pure_lang(prompt_text: str, language: str = 'japanese')
     elif language.lower() == 'chinese':
         from .G2P.Chinese.ChineseG2P import chinese_to_phones
         text_clean, _, phones, word2ph = chinese_to_phones(prompt_text)
-        if model_manager.load_roberta_model():
+        if len(phones) > 0 and text_clean and model_manager.load_roberta_model():
             # 原路径默认只存在一种固定的 RoBERTa 输入/输出布局。
             # 这里对 ONNX 输入和输出都做归一化处理，
             # 让中文韵律修复可以兼容多种导出的 RoBERTa 变体。

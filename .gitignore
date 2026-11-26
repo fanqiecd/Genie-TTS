@@ -7,7 +7,11 @@ open_jtalk_dic_utf_8-1.11/
 Docs/
 GenieData/
 CharacterModels/
+ReferenceAudios/
+Output/
 UserData/
+.hf_cache/
+.env
 GENIE_ENV/
 Deprecated/
 test/
