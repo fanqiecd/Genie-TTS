@@ -289,14 +289,19 @@ Genie-TTS provides a multi-stage CPU `Dockerfile` and `docker-compose.yml` suppo
 # 1. (Optional) Copy environment template and customize mirrors/settings
 cp .env.example .env
 
-# 2. Build and start the FastAPI server
-docker compose up -d --build
+# 2. Pull the prebuilt multi-arch image from GitHub Packages and start (recommended)
+docker compose pull && docker compose up -d
+
+# Or build locally instead:
+# docker compose up -d --build
 
 # 3. Verify server health
 curl http://127.0.0.1:8000/health
 ```
 
-> **Mainland China users:** Uncomment `APT_MIRROR`, `PIP_INDEX_URL`, and `HF_ENDPOINT=https://hf-mirror.com` in `.env` before running `docker compose up -d --build`.
+Prebuilt multi-arch images (`linux/amd64`, `linux/arm64`) are published automatically via GitHub Actions to `ghcr.io/fanqiecd/genie-tts:latest`.
+
+> **Mainland China users:** Uncomment `APT_MIRROR`, `PIP_INDEX_URL`, and `HF_ENDPOINT=https://hf-mirror.com` in `.env` before building or running.
 
 ### Quick API Test with Predefined Character
 

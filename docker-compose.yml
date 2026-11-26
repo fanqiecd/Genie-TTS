@@ -8,7 +8,7 @@ services:
         APT_MIRROR: ${APT_MIRROR:-}
         PIP_INDEX_URL: ${PIP_INDEX_URL:-}
         INSTALL_TORCH: ${INSTALL_TORCH:-false}
-    image: genie-tts:latest
+    image: ${GENIE_IMAGE:-ghcr.io/fanqiecd/genie-tts:latest}
     container_name: genie-tts
     restart: unless-stopped
     ports:

@@ -71,6 +71,16 @@ class TestDockerDeploymentArtifacts:
         assert "HF_ENDPOINT=https://hf-mirror.com" in env_example
         assert "GENIE_DOWNLOAD_ROBERTA=1" in env_example
 
+    def test_github_docker_publish_workflow_valid(self):
+        wf_path = REPO_ROOT / ".github" / "workflows" / "docker-publish.yml"
+        assert wf_path.is_file()
+        wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        assert wf["env"]["REGISTRY"] == "ghcr.io"
+        job = wf["jobs"]["build-and-push"]
+        assert job["permissions"]["packages"] == "write"
+        build_step = next(s for s in job["steps"] if "docker/build-push-action" in s.get("uses", ""))
+        assert "linux/amd64,linux/arm64" in build_step["with"]["platforms"]
+
 
 class TestDockerServerAndDownloadHooks:
     def test_health_and_load_predefined_character_endpoints(self, monkeypatch):

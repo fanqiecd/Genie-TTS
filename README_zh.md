@@ -283,14 +283,19 @@ Genie-TTS 提供多阶段构建的 CPU `Dockerfile` 与 `docker-compose.yml`，�
 # 1.（可选）复制环境变量模板并按需修改镜像源与参数
 cp .env.example .env
 
-# 2. 构建并后台启动 FastAPI 服务
-docker compose up -d --build
+# 2. 直接拉取 GitHub Packages 预构建镜像启动（推荐，支持 amd64 / arm64）
+docker compose pull && docker compose up -d
+
+# 或本地自行构建启动：
+# docker compose up -d --build
 
 # 3. 检查服务健康状态
 curl http://127.0.0.1:8000/health
 ```
 
-> **中国大陆网络环境：** 在执行 `docker compose up -d --build` 前，取消 `.env` 中 `APT_MIRROR`、`PIP_INDEX_URL` 和 `HF_ENDPOINT=https://hf-mirror.com` 的注释即可自动使用国内镜像加速构建与模型下载。
+也可以直接使用 `docker run` 拉取预构建镜像：`ghcr.io/fanqiecd/genie-tts:latest`。
+
+> **中国大陆网络环境：** 如需本地构建，在执行 `docker compose up -d --build` 前取消 `.env` 中 `APT_MIRROR`、`PIP_INDEX_URL` 和 `HF_ENDPOINT=https://hf-mirror.com` 的注释即可自动使用国内镜像加速构建与模型下载。
 
 ### 使用预设角色快速测试
 
