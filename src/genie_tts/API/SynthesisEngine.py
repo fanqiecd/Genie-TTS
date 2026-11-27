@@ -117,9 +117,11 @@ class SynthesisEngine:
         ref_config: Dict[str, str],
         split_sentence: bool = True,
         speed: float = 1.0,
-        target_sample_rate: int = NATIVE_SAMPLE_RATE,
+        target_sample_rate: Optional[int] = None,
         normalize: bool = False,
         pause_ms: int = 0,
+        sample_steps: Optional[int] = None,
+        cfg_rate: Optional[float] = None,
         cancel_event: Optional[threading.Event] = None,
         on_sentence_done: Optional[Callable[[int, int, str, int], None]] = None,
     ) -> Iterator[Tuple[int, str, np.ndarray]]:
@@ -129,9 +131,6 @@ class SynthesisEngine:
             raise ValueError("Input text is empty or contains no synthesizable content.")
 
         vk = voice_key.lower()
-        pause_samples = (
-            make_silence(pause_ms, target_sample_rate) if pause_ms > 0 else None
-        )
 
         with self.lock:
             gsv_model = model_manager.get(vk)
@@ -139,6 +138,12 @@ class SynthesisEngine:
                 raise KeyError(
                     f"Voice model '{vk}' is not loaded. Load it first via POST /v1/voices or /load_predefined_character."
                 )
+
+            source_sr = int(getattr(gsv_model, "SAMPLE_RATE", NATIVE_SAMPLE_RATE) or NATIVE_SAMPLE_RATE)
+            effective_target_sr = int(target_sample_rate) if target_sample_rate is not None else source_sr
+            pause_samples = (
+                make_silence(pause_ms, effective_target_sr) if pause_ms > 0 else None
+            )
 
             prompt_audio = ReferenceAudio(
                 prompt_wav=ref_config["audio_path"],
@@ -153,23 +158,30 @@ class SynthesisEngine:
                 if cancel_event is not None and cancel_event.is_set():
                     break
                 tts_client.stop_event.clear()
-                raw_chunk = tts_client.tts(
-                    text=sentence,
-                    prompt_audio=prompt_audio,
-                    encoder=gsv_model.T2S_ENCODER,
-                    first_stage_decoder=gsv_model.T2S_FIRST_STAGE_DECODER,
-                    stage_decoder=gsv_model.T2S_STAGE_DECODER,
-                    vocoder=gsv_model.VITS,
-                    prompt_encoder=gsv_model.PROMPT_ENCODER,
-                    language=gsv_model.LANGUAGE,
-                )
+                tts_kwargs: Dict[str, Any] = {
+                    "text": sentence,
+                    "prompt_audio": prompt_audio,
+                    "encoder": gsv_model.T2S_ENCODER,
+                    "first_stage_decoder": gsv_model.T2S_FIRST_STAGE_DECODER,
+                    "stage_decoder": gsv_model.T2S_STAGE_DECODER,
+                    "vocoder": gsv_model.VITS,
+                    "prompt_encoder": gsv_model.PROMPT_ENCODER,
+                    "language": gsv_model.LANGUAGE,
+                }
+                if getattr(gsv_model, "CFM_DIT", None) is not None:
+                    tts_kwargs["gsv_model"] = gsv_model
+                    if sample_steps is not None:
+                        tts_kwargs["sample_steps"] = sample_steps
+                    if cfg_rate is not None:
+                        tts_kwargs["cfg_rate"] = cfg_rate
+                raw_chunk = tts_client.tts(**tts_kwargs)
                 if raw_chunk is None:
                     continue
                 processed = postprocess_audio(
                     raw_chunk,
                     speed=speed,
-                    source_sample_rate=NATIVE_SAMPLE_RATE,
-                    target_sample_rate=target_sample_rate,
+                    source_sample_rate=source_sr,
+                    target_sample_rate=effective_target_sr,
                     normalize=normalize,
                 )
                 if processed.size == 0:
@@ -178,7 +190,12 @@ class SynthesisEngine:
                     processed = np.concatenate([processed, pause_samples], axis=0)
 
                 if on_sentence_done is not None:
-                    on_sentence_done(idx + 1, total, sentence, audio_duration_ms(processed.size, target_sample_rate))
+                    on_sentence_done(
+                        idx + 1,
+                        total,
+                        sentence,
+                        audio_duration_ms(processed.size, effective_target_sr),
+                    )
 
                 yield idx, sentence, processed
 
@@ -194,12 +211,15 @@ class SynthesisEngine:
         speed: float = 1.0,
         normalize: bool = False,
         pause_ms: int = 0,
+        sample_steps: Optional[int] = None,
+        cfg_rate: Optional[float] = None,
         cancel_event: Optional[threading.Event] = None,
         on_sentence_done: Optional[Callable[[int, int, str, int], None]] = None,
     ) -> SynthesisResult:
         """Synthesize full audio in memory and return encoded bytes + timing telemetry."""
         fmt = normalize_output_format(response_format)
-        target_sr = resolve_sample_rate(fmt, sample_rate)
+        native_sr = model_manager.get_character_sample_rate(voice_key.lower())
+        target_sr = resolve_sample_rate(fmt, sample_rate, native_sample_rate=native_sr)
 
         self.metrics.record_start()
         t0 = time.perf_counter()
@@ -214,6 +234,8 @@ class SynthesisEngine:
                 target_sample_rate=target_sr,
                 normalize=normalize,
                 pause_ms=pause_ms,
+                sample_steps=sample_steps,
+                cfg_rate=cfg_rate,
                 cancel_event=cancel_event,
                 on_sentence_done=on_sentence_done,
             ):

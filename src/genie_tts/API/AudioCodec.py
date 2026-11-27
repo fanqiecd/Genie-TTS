@@ -71,7 +71,12 @@ def normalize_output_format(fmt: Optional[str], default: str = "wav") -> str:
     return canonical
 
 
-def resolve_sample_rate(fmt: str, requested_sr: Optional[int] = None) -> int:
+def resolve_sample_rate(
+    fmt: str,
+    requested_sr: Optional[int] = None,
+    *,
+    native_sample_rate: int = NATIVE_SAMPLE_RATE,
+) -> int:
     """Validate and resolve the target sample rate for a given output format."""
     if fmt == "opus":
         if requested_sr is None:
@@ -84,7 +89,7 @@ def resolve_sample_rate(fmt: str, requested_sr: Optional[int] = None) -> int:
         return requested_sr
 
     if requested_sr is None:
-        return NATIVE_SAMPLE_RATE
+        return int(native_sample_rate)
     if not (MIN_SAMPLE_RATE <= requested_sr <= MAX_SAMPLE_RATE):
         raise ValueError(
             f"Sample rate {requested_sr} out of range [{MIN_SAMPLE_RATE}, {MAX_SAMPLE_RATE}]."

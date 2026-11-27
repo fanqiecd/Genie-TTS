@@ -12,6 +12,7 @@ from .Converter import (
     convert,
     convert_directory,
     convert_from_huggingface,
+    convert_vocoder,
     inspect_checkpoint,
     list_hf_checkpoints,
 )
@@ -21,9 +22,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="genie-convert",
         description=(
-            "Convert GPT-SoVITS (v2 / v2Pro / v2ProPlus) checkpoints to Genie ONNX format without requiring PyTorch.\n"
-            "Supports local .ckpt/.pth/.safetensors files, nested local directories (e.g. s1/ + s2/), "
-            "and direct HuggingFace repository URLs (e.g. https://huggingface.co/Moear/AzurLane-GPT-SoVITS-v2ProPlus)."
+            "Convert GPT-SoVITS (v2 / v2Pro / v2ProPlus / v4 / v5dev / v5turbo) checkpoints to Genie ONNX without PyTorch.\n"
+            "Supports local .ckpt/.pth/.safetensors files (including V4/V5 LoRA merging), nested local directories "
+            "(e.g. s1/ + s2/), 48kHz HiFi-GAN vocoder conversion, and direct HuggingFace repository URLs."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -38,6 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="HuggingFace model repo ID or URL (e.g. https://huggingface.co/Moear/AzurLane-GPT-SoVITS-v2ProPlus).",
     )
     src.add_argument("--inspect", dest="inspect_pth", help="Inspect a local .pth (and optional --ckpt) without converting.")
+    src.add_argument("--vocoder-only", dest="vocoder_only_pth", help="Convert only a V4/V5 48kHz HiFi-GAN vocoder.pth -> ONNX.")
 
     sel = parser.add_argument_group("Selection & Options")
     sel.add_argument("-o", "--output", dest="output_dir", help="Target directory for converted Genie ONNX files.")
@@ -49,9 +51,11 @@ def build_parser() -> argparse.ArgumentParser:
     sel.add_argument(
         "--model-type",
         default="auto",
-        choices=("auto", "v2", "v2Pro", "v2ProPlus"),
+        choices=("auto", "v2", "v2Pro", "v2ProPlus", "v4", "v5dev", "v5turbo"),
         help="Override auto-detected SoVITS architecture (default: auto).",
     )
+    sel.add_argument("--base-model", dest="base_model_path", help="Local pretrained V4/V5 base .pth for LoRA merging.")
+    sel.add_argument("--vocoder", dest="vocoder_pth_path", help="Optional V4/V5 vocoder.pth to bundle into the output directory.")
     sel.add_argument("--no-verify", action="store_true", help="Skip post-conversion artifact & offset verification.")
     sel.add_argument("--verify-ort", action="store_true", help="Also verify by loading all generated ONNX sessions in ORT.")
     sel.add_argument("--no-checksum", action="store_true", help="Skip SHA256SUMS verification for HuggingFace downloads.")
@@ -90,6 +94,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not args.output_dir:
             parser.error("--output / -o is required for conversion.")
 
+        if args.vocoder_only_pth:
+            out_onnx = convert_vocoder(args.vocoder_only_pth, args.output_dir)
+            payload = {"status": "success", "vocoder_onnx": out_onnx}
+            print(json.dumps(payload, indent=2, ensure_ascii=False) if args.as_json else f"Converted vocoder -> {out_onnx}")
+            return 0
+
         verify = not args.no_verify
         if args.hf_repo:
             result = convert_from_huggingface(
@@ -103,6 +113,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 verify=verify,
                 verify_ort=args.verify_ort,
                 verify_checksum=not args.no_checksum,
+                base_model_path=args.base_model_path,
+                vocoder_pth_path=args.vocoder_pth_path,
             )
         elif args.source_dir:
             result = convert_directory(
@@ -113,6 +125,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 model_type=args.model_type,
                 verify=verify,
                 verify_ort=args.verify_ort,
+                base_model_path=args.base_model_path,
+                vocoder_pth_path=args.vocoder_pth_path,
             )
         elif args.ckpt and args.pth:
             result = convert(
@@ -122,9 +136,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 model_type=args.model_type,
                 verify=verify,
                 verify_ort=args.verify_ort,
+                base_model_path=args.base_model_path,
+                vocoder_pth_path=args.vocoder_pth_path,
             )
         else:
-            parser.error("Provide --ckpt + --pth, --dir, --hf, or --inspect.")
+            parser.error("Provide --ckpt + --pth, --dir, --hf, --vocoder-only, or --inspect.")
             return 2
 
         if args.as_json:

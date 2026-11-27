@@ -40,7 +40,8 @@ SUPPORTED_AUDIO_EXTS = {'.wav', '.mp3', '.flac', '.ogg', '.aiff', '.aif'}
 
 def check_onnx_model_dir(onnx_model_dir: Union[str, os.PathLike]) -> None:
     """
-    Checks if the directory contains the necessary ONNX model files for Genie TTS (v2 or v2ProPlus).
+    Checks if the directory contains the necessary ONNX model files for Genie TTS
+    (v2, v2Pro/v2ProPlus, v4, v5dev, or v5turbo).
     Raises a FileNotFoundError with detailed instructions if validation fails.
     """
     model_path = Path(onnx_model_dir)
@@ -49,46 +50,65 @@ def check_onnx_model_dir(onnx_model_dir: Union[str, os.PathLike]) -> None:
     if not model_path.exists() or not model_path.is_dir():
         raise FileNotFoundError(f"The model directory '{onnx_model_dir}' does not exist or is not a directory.")
 
-    # 2. Define required files
-    # Base files required by both v2 and v2ProPlus
-    required_base_files = {
+    # 2. Define required files for v2/v2ProPlus and v4/v5 architectures
+    required_v2_files = {
         "t2s_encoder_fp32.bin",
         "t2s_encoder_fp32.onnx",
         "t2s_first_stage_decoder_fp32.onnx",
         "t2s_shared_fp16.bin",
         "t2s_stage_decoder_fp32.onnx",
         "vits_fp16.bin",
-        "vits_fp32.onnx"
+        "vits_fp32.onnx",
+    }
+    required_v4v5_files = {
+        "t2s_encoder_fp32.bin",
+        "t2s_encoder_fp32.onnx",
+        "t2s_first_stage_decoder_fp32.onnx",
+        "t2s_shared_fp16.bin",
+        "t2s_stage_decoder_fp32.onnx",
+        "v4_ref_enc_fp32.onnx",
+        "v4_ref_enc_fp16.bin",
+        "v4_encp_fp32.onnx",
+        "v4_encp_fp16.bin",
+        "cfm_cond_fp32.onnx",
+        "cfm_cond_fp16.bin",
+        "cfm_dit_fp32.onnx",
+        "cfm_dit_fp16.bin",
+        "model_config.json",
     }
 
     # 3. Get current files in directory
     existing_files = set(f.name for f in model_path.iterdir() if f.is_file())
 
-    # 4. Validate
-    # We check if the base files exist. If base files are missing, the model is definitely unusable.
-    if not required_base_files.issubset(existing_files):
-        missing = required_base_files - existing_files
+    # 4. Validate against V4/V5 layout or V2/V2ProPlus layout
+    is_v4v5_layout = (
+        "cfm_dit_fp32.onnx" in existing_files
+        or "v4_encp_fp32.onnx" in existing_files
+        or "model_config.json" in existing_files
+    )
+    if required_v2_files.issubset(existing_files) or required_v4v5_files.issubset(existing_files):
+        return
 
-        # Construct detailed error message
-        error_msg = (
-            f"\n\n[Genie Error] Invalid ONNX model directory: '{model_path}'\n"
-            "===============================================================\n"
-            f"Missing base files: {', '.join(missing)}\n"
-            "A valid model folder must contain at least the following files.\n"
-            "1. [v2 Base] (Required for all models):\n"
-            "   - t2s_encoder_fp32.bin\n"
-            "   - t2s_encoder_fp32.onnx\n"
-            "   - t2s_first_stage_decoder_fp32.onnx\n"
-            "   - t2s_shared_fp16.bin\n"
-            "   - t2s_stage_decoder_fp32.onnx\n"
-            "   - vits_fp16.bin\n"
-            "   - vits_fp32.onnx\n"
-            "2. [v2ProPlus Additions] (Required for v2pp features):\n"
-            "   - prompt_encoder_fp16.bin\n"
-            "   - prompt_encoder_fp32.onnx\n"
-            "===============================================================\n"
-        )
-        raise FileNotFoundError(error_msg)
+    expected_set = required_v4v5_files if is_v4v5_layout else required_v2_files
+    missing = sorted(expected_set - existing_files)
+
+    # Construct detailed error message
+    error_msg = (
+        f"\n\n[Genie Error] Invalid ONNX model directory: '{model_path}'\n"
+        "===============================================================\n"
+        f"Missing required files: {', '.join(missing)}\n"
+        "A valid model folder must contain one of the following layouts:\n"
+        "1. [v2 / v2Pro / v2ProPlus]:\n"
+        "   - t2s_encoder_fp32.{onnx,bin}, t2s_first_stage_decoder_fp32.onnx,\n"
+        "     t2s_stage_decoder_fp32.onnx, t2s_shared_fp16.bin, vits_fp32.onnx, vits_fp16.bin\n"
+        "   - Optional (v2Pro/v2ProPlus): prompt_encoder_fp32.onnx, prompt_encoder_fp16.bin\n"
+        "2. [v4 / v5dev / v5turbo]:\n"
+        "   - t2s_* files + v4_ref_enc_fp32.onnx/fp16.bin, v4_encp_fp32.onnx/fp16.bin,\n"
+        "     cfm_cond_fp32.onnx/fp16.bin, cfm_dit_fp32.onnx/fp16.bin, model_config.json\n"
+        "   - Optional bundled vocoder: vocoder_fp32.onnx, vocoder_fp16.bin\n"
+        "===============================================================\n"
+    )
+    raise FileNotFoundError(error_msg)
 
 
 def load_character(
@@ -356,12 +376,14 @@ def convert_to_onnx(
         model_type: str = "auto",
         verify: bool = True,
         verify_ort: bool = False,
+        base_model_path: Optional[Union[str, PathLike]] = None,
+        vocoder_pth_path: Optional[Union[str, PathLike]] = None,
 ) -> Dict:
     """
-    Converts GPT-SoVITS checkpoints (v2, v2Pro, v2ProPlus) to Genie ONNX format.
+    Converts GPT-SoVITS checkpoints (v2, v2Pro, v2ProPlus, v4, v5dev, v5turbo) to Genie ONNX format.
 
-    Standard PyTorch ZIP (`.ckpt`/`.pth`) and `.safetensors` checkpoints are converted
-    directly in pure Python/NumPy without requiring PyTorch to be installed.
+    Standard PyTorch ZIP (`.ckpt`/`.pth`) and `.safetensors` checkpoints (including V4/V5 LoRA weights)
+    are converted directly in pure Python/NumPy without requiring PyTorch to be installed.
     """
     from .Converter.Converter import convert
 
@@ -372,6 +394,8 @@ def convert_to_onnx(
         model_type=model_type,
         verify=verify,
         verify_ort=verify_ort,
+        base_model_path=os.fspath(base_model_path) if base_model_path is not None else None,
+        vocoder_pth_path=os.fspath(vocoder_pth_path) if vocoder_pth_path is not None else None,
     )
 
 
@@ -385,6 +409,8 @@ def convert_directory(
         model_type: str = "auto",
         verify: bool = True,
         verify_ort: bool = False,
+        base_model_path: Optional[Union[str, PathLike]] = None,
+        vocoder_pth_path: Optional[Union[str, PathLike]] = None,
 ) -> Dict:
     """Recursively discover `.ckpt` + `.pth` inside `source_dir` (e.g. `s1/` + `s2/`) and convert to Genie ONNX."""
     from .Converter.Converter import convert_directory as _convert_directory
@@ -398,6 +424,8 @@ def convert_directory(
         model_type=model_type,
         verify=verify,
         verify_ort=verify_ort,
+        base_model_path=os.fspath(base_model_path) if base_model_path is not None else None,
+        vocoder_pth_path=os.fspath(vocoder_pth_path) if vocoder_pth_path is not None else None,
     )
 
 
@@ -414,6 +442,8 @@ def convert_from_huggingface(
         verify: bool = True,
         verify_ort: bool = False,
         verify_checksum: bool = True,
+        base_model_path: Optional[Union[str, PathLike]] = None,
+        vocoder_pth_path: Optional[Union[str, PathLike]] = None,
 ) -> Dict:
     """Download a selected `.ckpt` + `.pth` pair from a HuggingFace repo/URL and convert to Genie ONNX."""
     from .Converter.Converter import convert_from_huggingface as _convert_from_hf
@@ -430,6 +460,21 @@ def convert_from_huggingface(
         verify=verify,
         verify_ort=verify_ort,
         verify_checksum=verify_checksum,
+        base_model_path=os.fspath(base_model_path) if base_model_path is not None else None,
+        vocoder_pth_path=os.fspath(vocoder_pth_path) if vocoder_pth_path is not None else None,
+    )
+
+
+def convert_vocoder(
+        vocoder_pth_path: Union[str, PathLike],
+        output_dir: Union[str, PathLike],
+) -> str:
+    """Convert a GPT-SoVITS V4/V5 48 kHz HiFi-GAN `vocoder.pth` to Genie ONNX without PyTorch."""
+    from .Converter.Converter import convert_vocoder as _convert_vocoder
+
+    return _convert_vocoder(
+        vocoder_pth_path=os.fspath(vocoder_pth_path),
+        output_dir=os.fspath(output_dir),
     )
 
 

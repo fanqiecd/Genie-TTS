@@ -43,6 +43,7 @@ class TTSPlayer:
         self._play: bool = False
         self._current_save_path: Optional[str] = None
         self._session_audio_chunks: List[np.ndarray] = []
+        self._session_sample_rate: int = sample_rate
         self._split: bool = False
         self._session_speaker: str = ''
         self._session_prompt_audio = None
@@ -91,20 +92,34 @@ class TTSPlayer:
                     continue
 
                 tts_client.stop_event.clear()
-                audio_chunk = tts_client.tts(
-                    text=sentence,
-                    prompt_audio=prompt_audio,
-                    encoder=gsv_model.T2S_ENCODER,
-                    first_stage_decoder=gsv_model.T2S_FIRST_STAGE_DECODER,
-                    stage_decoder=gsv_model.T2S_STAGE_DECODER,
-                    vocoder=gsv_model.VITS,
-                    prompt_encoder=gsv_model.PROMPT_ENCODER,
-                    language=gsv_model.LANGUAGE,
-                )
+                chunk_sr = int(getattr(gsv_model, "SAMPLE_RATE", self.sample_rate) or self.sample_rate)
+                self._session_sample_rate = chunk_sr
+                tts_kwargs = {
+                    "text": sentence,
+                    "prompt_audio": prompt_audio,
+                    "encoder": gsv_model.T2S_ENCODER,
+                    "first_stage_decoder": gsv_model.T2S_FIRST_STAGE_DECODER,
+                    "stage_decoder": gsv_model.T2S_STAGE_DECODER,
+                    "vocoder": gsv_model.VITS,
+                    "prompt_encoder": gsv_model.PROMPT_ENCODER,
+                    "language": gsv_model.LANGUAGE,
+                }
+                if getattr(gsv_model, "CFM_DIT", None) is not None:
+                    tts_kwargs["gsv_model"] = gsv_model
+                audio_chunk = tts_client.tts(**tts_kwargs)
 
                 if audio_chunk is not None:
                     if self._play:
-                        self._audio_queue.put(audio_chunk)
+                        playback_chunk = audio_chunk
+                        if chunk_sr != self.sample_rate:
+                            import soxr
+                            playback_chunk = soxr.resample(
+                                np.asarray(audio_chunk, dtype=np.float32).reshape(-1),
+                                chunk_sr,
+                                self.sample_rate,
+                                quality="hq",
+                            ).astype(np.float32)
+                        self._audio_queue.put(playback_chunk)
                     if self._current_save_path:
                         self._session_audio_chunks.append(audio_chunk)
 
@@ -160,7 +175,7 @@ class TTSPlayer:
             with wave.open(self._current_save_path, 'wb') as wf:
                 wf.setnchannels(self.channels)
                 wf.setsampwidth(self.bytes_per_sample)
-                wf.setframerate(self.sample_rate)
+                wf.setframerate(self._session_sample_rate or self.sample_rate)
                 wf.writeframes(self._preprocess_for_playback(full_audio))
             logger.info(f"Audio successfully saved to {os.path.abspath(self._current_save_path)}")
         except Exception as e:
@@ -199,6 +214,7 @@ class TTSPlayer:
             self._split = split
             self._current_save_path = save_path
             self._session_audio_chunks = []
+            self._session_sample_rate = self.sample_rate
             self._session_speaker = speaker if speaker is not None else context.current_speaker
             self._session_prompt_audio = prompt_audio if prompt_audio is not None else context.current_prompt_audio
 

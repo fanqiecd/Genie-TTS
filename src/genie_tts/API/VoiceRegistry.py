@@ -549,6 +549,8 @@ class VoiceRegistry:
             "ready": is_loaded and (has_ref or bool(refs)),
             "predefined": is_predefined,
             "language": language,
+            "model_type": model_manager.get_character_model_type(vk) if is_loaded else None,
+            "sample_rate": model_manager.get_character_sample_rate(vk) if is_loaded else 32000,
             "aliases": aliases,
             "model_dir": model_manager.character_model_paths.get(vk),
             "default_reference": default_ref,

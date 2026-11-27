@@ -72,6 +72,8 @@ class ReferenceAudio:
             weakref.WeakKeyDictionary()
         )
         self._last_prompt_encoder_id: Optional[int] = None
+        self._v4_ge_cache: "weakref.WeakKeyDictionary[InferenceSession, np.ndarray]" = weakref.WeakKeyDictionary()
+        self._mel_v4_norm: Optional[np.ndarray] = None
 
         self._initialized = True
         # 初始化全部成功后再写入缓存，避免异常留下半初始化的脏对象。
@@ -87,6 +89,29 @@ class ReferenceAudio:
         """清空 ReferenceAudio 的缓存"""
         cls._prompt_cache.clear()
         trim_process_memory()
+
+    def get_mel_v4_norm(self) -> np.ndarray:
+        """Compute and cache normalized 100-band Mel spectrogram for V4/V5 CFM conditioning."""
+        if self._mel_v4_norm is None:
+            from .MelProcessing import mel_spectrogram_v4, norm_spec
+
+            self._mel_v4_norm = norm_spec(mel_spectrogram_v4(self.audio_32k))
+        return self._mel_v4_norm
+
+    def get_v4_ge(self, ref_enc: InferenceSession) -> np.ndarray:
+        """Compute and cache V4/V5 speaker style embedding `ge` [1, 512, 1] per ref_enc session."""
+        try:
+            cached = self._v4_ge_cache.get(ref_enc)
+        except TypeError:
+            cached = None
+        if cached is not None:
+            return cached
+        ge = ref_enc.run(None, {"ref_audio": self.audio_32k})[0]
+        try:
+            self._v4_ge_cache[ref_enc] = ge
+        except TypeError:
+            pass
+        return ge
 
     def update_global_emb(self, prompt_encoder: InferenceSession) -> None:
         try:

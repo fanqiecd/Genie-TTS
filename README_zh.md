@@ -164,9 +164,9 @@ print("🎉 Audio generation complete!")
 
 ---
 
-## 🔧 模型转换（零 PyTorch 依赖 · 支持 v2 / v2Pro / v2ProPlus 与 HuggingFace 仓库直转）
+## 🔧 模型转换（零 PyTorch 依赖 · 支持 v2 / v2Pro / v2ProPlus / v4 / v5dev / v5turbo 与 HuggingFace 仓库直转）
 
-内置转换工具采用**纯 Python/NumPy 延迟解析器**，无需安装 PyTorch 即可直接转换标准 GPT-SoVITS **v2、v2Pro、v2ProPlus** 的 `.ckpt`/`.pth`/`.safetensors` 权重（包括 FP16 导出权重、Lightning `state_dict`、原始训练 `G_*.pth` 以及嵌套 `s1/`+`s2/` 多轮仓库如 `Moear/AzurLane-GPT-SoVITS-v2ProPlus`），并自动通过权重张量结构识别架构、校验 `SHA256SUMS` 与外部权重偏移：
+内置转换工具采用**纯 Python/NumPy 延迟解析器 + 编程式 ONNX 构图器**，无需安装 PyTorch 即可直接转换标准 GPT-SoVITS **v2、v2Pro、v2ProPlus、v4、v5dev、v5turbo** 的 `.ckpt`/`.pth`/`.safetensors` 权重（包括 FP16 导出权重、Lightning `state_dict`、原始训练 `G_*.pth`、**V4/V5 PEFT LoRA 权重纯 NumPy 自动合并**、**48 kHz HiFi-GAN 声码器转换**以及嵌套 `s1/`+`s2/` 多轮仓库如 `Moear/AzurLane-GPT-SoVITS-v2ProPlus`），并自动识别架构、校验 `SHA256SUMS` 与外部权重偏移：
 
 ### 1. 直接转换 HuggingFace 仓库（推荐，仅按需下载选定的单组权重）
 
@@ -184,16 +184,19 @@ genie.convert_from_huggingface(
 )
 ```
 
-### 2. 转换本地单文件对或嵌套目录
+### 2. 转换本地单文件对或嵌套目录（含 V4 / V5 全量与 LoRA）
 
 ```python
 import genie_tts as genie
 
-# 方式 A：指定本地 .ckpt 与 .pth
+# 方式 A：指定本地 .ckpt 与 .pth（自动识别 v2/v2Pro/v2ProPlus/v4/v5dev/v5turbo）
 genie.convert_to_onnx(
     torch_pth_path=r"<YOUR .PTH MODEL FILE>",
     torch_ckpt_path=r"<YOUR .CKPT CHECKPOINT FILE>",
     output_dir=r"<ONNX MODEL OUTPUT DIRECTORY>",
+    # 若离线转换 V4/V5 LoRA 或将 48 kHz 声码器一并打包进角色目录，可额外传入：
+    # base_model_path=r"./s2Gv5turbo.pth",
+    # vocoder_pth_path=r"./vocoder.pth",
 )
 
 # 方式 B：自动递归扫描本地目录（兼容 all-characters/s1 + s2 等嵌套布局）
@@ -202,6 +205,9 @@ genie.convert_directory(
     output_dir=r"./CharacterModels/azurlane_jp",
     ckpt_filter="e12",
 )
+
+# 方式 C：单独转换 48 kHz HiFi-GAN 声码器（可选；首次加载 V4/V5 模型时会自动下载并共享缓存）
+genie.convert_vocoder(r"./vocoder.pth", r"./GenieData/Vocoders/v5")
 ```
 
 ### 3. 命令行工具（`genie-convert` / `python -m genie_tts.Converter`）
@@ -217,11 +223,22 @@ python -m genie_tts.Converter \
   --output ./CharacterModels/azurlane_zh \
   --verify-ort
 
+# 转换 V4 / V5（v5turbo / v5dev）LoRA 权重（不传 --base-model 时会自动拉取官方对应底模合并）
+python -m genie_tts.Converter \
+  --ckpt ./my_v5turbo.ckpt \
+  --pth ./my_v5turbo_lora.pth \
+  --base-model ./s2Gv5turbo.pth \
+  --output ./CharacterModels/my_v5turbo \
+  --verify-ort
+
+# 单独转换 V4/V5 48 kHz HiFi-GAN 声码器
+python -m genie_tts.Converter --vocoder-only ./vocoder.pth --output ./GenieData/Vocoders/v5
+
 # 检查本地权重架构（无需加载全部权重入内存）
 python -m genie_tts.Converter --inspect ./model.pth
 ```
 
-> 亦可直接通过 FastAPI `POST /v1/convert`（支持传入 `hf_repo` 与 `load_as_voice` 实现转换后热加载）或 `GET /v1/convert/hf` 远程调用。仅极早期 PyTorch < 1.6 非 ZIP 格式权重才需回退安装 `torch`。
+> 亦可直接通过 FastAPI `POST /v1/convert`（支持传入 `hf_repo`、`base_model_path`、`vocoder_pth_path` 与 `load_as_voice` 实现转换后热加载）或 `GET /v1/convert/hf` 远程调用。V4/V5 音色自动输出原生 **48 kHz** 音频（CPU 推荐优先使用 4 步 `v5turbo`；`v4` 默认 8 步，`v5dev` 默认 32 步 + CFG 1.30），单次请求亦可通过 `sample_steps` / `cfg_rate` 动态调节。仅极早期 PyTorch < 1.6 非 ZIP 格式权重才需回退安装 `torch`。
 
 ---
 
@@ -339,6 +356,8 @@ curl -X POST http://127.0.0.1:8000/tts \
 | `GENIE_DOWNLOAD_ROBERTA` / `GENIE_ROBERTA_VARIANT` / `GENIE_ROBERTA_PRECISION` | `1` / `fp16` / `int8` | 中文 RoBERTa 开关、下载精度（`fp16` 省一半磁盘）与运行量化精度（`int8` 省约 4x 内存）；低配可设 `GENIE_DOWNLOAD_ROBERTA=0` |
 | `GENIE_LANGS` *(构建参数)* | `all` | 镜像内打包语种：`all` 或子集如 `zh,en`（`:slim` 镜像默认值，约小 180MB） |
 | `GENIE_T2S_PRECISION` | `int8` | T2S CPU 优化模式：`int8`（默认，融合 Transformer + `DynamicQuantizeMatMul`）、`fp32`（无损融合）或 `raw` |
+| `GENIE_CFM_PRECISION` | `int8` | V4/V5 CFM DiT CPU 优化模式：`int8`（默认，`DynamicQuantizeMatMul` + 融合 `MultiHeadAttention`）或 `fp32` |
+| `GENIE_CFM_STEPS` / `GENIE_CFM_CFG_RATE` | *(按模型默认)* | 全局覆写 V4/V5 CFM 采样步数（默认 `v5turbo=4`、`v4=8`、`v5dev=32`）与 CFG 引导强度（`v5dev=1.30`，其余 `0.0`） |
 | `GENIE_FOLD_VITS_WEIGHT_NORM` | `1` | 加载时无损预折叠 VITS `weight_norm` 权重（`1`/`0`） |
 | `GENIE_ORT_INTRA_THREADS` / `GENIE_ORT_T2S_STAGE_THREADS` | *(自动)* | 可选 ONNX Runtime 线程数覆写（默认按物理核与容器 cgroup CPU 配额自动调优） |
 | `HF_ENDPOINT` | `https://huggingface.co` | HuggingFace 地址（国内可设为 `https://hf-mirror.com`） |
@@ -353,8 +372,9 @@ curl -X POST http://127.0.0.1:8000/tts \
 
 * [x] **🚀 模型兼容性**
 
-    * [x] 支持 `V2ProPlus`。
-    * [ ] 支持 `V3`、`V4` 等更多版本。
+    * [x] 支持 `V2`、`V2Pro` 与 `V2ProPlus`。
+    * [x] 支持 `V4`、`V5dev` 与 `V5turbo`（零 PyTorch 转换、LoRA 自动合并、48 kHz HiFi-GAN、CPU INT8 DiT 加速）。
+    * [ ] 支持旧版 `V3`（24 kHz BigVGAN）与后续新版本。
 
 * [x] **📦 简易部署**
 

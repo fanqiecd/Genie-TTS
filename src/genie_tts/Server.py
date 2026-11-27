@@ -46,6 +46,7 @@ from .API.VoiceRegistry import VALID_LANGUAGES, voice_registry
 from .Audio.ReferenceAudio import ReferenceAudio
 from .Core.ModelOptimizer import (
     detect_physical_cores,
+    get_cfm_precision,
     get_idle_unload_seconds,
     get_memory_profile,
     get_process_memory_mb,
@@ -388,6 +389,18 @@ class OpenAISpeechRequest(BaseModel):
         default=None,
         description="Auto-load predefined voice if not yet loaded (overrides GENIE_AUTO_LOAD_PREDEFINED).",
     )
+    sample_steps: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=64,
+        description="Optional CFM ODE sampling steps for V4/V5 models (defaults: v4=8, v5turbo=4, v5dev=32).",
+    )
+    cfg_rate: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=5.0,
+        description="Optional Classifier-Free Guidance rate for V4/V5 models (defaults: v4/v5turbo=0.0, v5dev=1.30).",
+    )
 
 
 class VendorTTSRequest(BaseModel):
@@ -412,6 +425,8 @@ class VendorTTSRequest(BaseModel):
     reference_audio_text: Optional[str] = None
     reference_audio_language: Optional[str] = None
     auto_load: Optional[bool] = None
+    sample_steps: Optional[int] = Field(default=None, ge=1, le=64)
+    cfg_rate: Optional[float] = Field(default=None, ge=0.0, le=5.0)
 
 
 class BatchTTSItem(BaseModel):
@@ -455,6 +470,8 @@ class AsyncTTSTaskRequest(BaseModel):
     reference_audio_text: Optional[str] = None
     reference_audio_language: Optional[str] = None
     auto_load: Optional[bool] = None
+    sample_steps: Optional[int] = Field(default=None, ge=1, le=64)
+    cfg_rate: Optional[float] = Field(default=None, ge=0.0, le=5.0)
 
 
 class LoadVoiceRequest(BaseModel):
@@ -611,11 +628,14 @@ async def _execute_vendor_tts(
     reference_audio_text: Optional[str] = None,
     reference_audio_language: Optional[str] = None,
     auto_load: Optional[bool] = None,
+    sample_steps: Optional[int] = None,
+    cfg_rate: Optional[float] = None,
 ) -> Response:
     cleaned_text = _validate_text_input(text, is_async_task=False)
     try:
         fmt = normalize_output_format(response_format)
-        target_sr = resolve_sample_rate(fmt, sample_rate)
+        if sample_rate is not None:
+            resolve_sample_rate(fmt, sample_rate)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -631,6 +651,12 @@ async def _execute_vendor_tts(
         require_model_loaded=True,
     )
 
+    try:
+        native_sr = model_manager.get_character_sample_rate(voice_key)
+        target_sr = resolve_sample_rate(fmt, sample_rate, native_sample_rate=native_sr)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     if stream and return_type == "binary":
         return await _stream_vendor_tts(
             voice_key=voice_key,
@@ -644,6 +670,8 @@ async def _execute_vendor_tts(
             normalize=normalize,
             pause_ms=pause_ms,
             save_path=save_path,
+            sample_steps=sample_steps,
+            cfg_rate=cfg_rate,
         )
 
     try:
@@ -658,6 +686,8 @@ async def _execute_vendor_tts(
             speed=speed,
             normalize=normalize,
             pause_ms=pause_ms,
+            sample_steps=sample_steps,
+            cfg_rate=cfg_rate,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -723,6 +753,8 @@ async def _stream_vendor_tts(
     normalize: bool,
     pause_ms: int,
     save_path: Optional[str],
+    sample_steps: Optional[int] = None,
+    cfg_rate: Optional[float] = None,
 ) -> StreamingResponse:
     loop = asyncio.get_running_loop()
     chunk_queue: "asyncio.Queue[Optional[bytes]]" = asyncio.Queue()
@@ -746,6 +778,8 @@ async def _stream_vendor_tts(
                     target_sample_rate=target_sr,
                     normalize=normalize,
                     pause_ms=pause_ms,
+                    sample_steps=sample_steps,
+                    cfg_rate=cfg_rate,
                     cancel_event=cancel_event,
                 ):
                     total_samples += audio_chunk.size
@@ -766,6 +800,8 @@ async def _stream_vendor_tts(
                     target_sample_rate=target_sr,
                     normalize=normalize,
                     pause_ms=pause_ms,
+                    sample_steps=sample_steps,
+                    cfg_rate=cfg_rate,
                     cancel_event=cancel_event,
                 ):
                     total_samples += audio_chunk.size
@@ -920,6 +956,7 @@ def system_status_endpoint():
         "cpu_optimization": {
             "physical_cores": detect_physical_cores(),
             "t2s_precision": get_t2s_precision(),
+            "cfm_precision": get_cfm_precision(),
             "fold_vits_weight_norm": should_fold_vits_weight_norm(),
             "ort_intra_threads_override": os.getenv("GENIE_ORT_INTRA_THREADS") or None,
             "ort_t2s_stage_threads_override": os.getenv("GENIE_ORT_T2S_STAGE_THREADS") or None,
@@ -939,6 +976,7 @@ def system_status_endpoint():
             "cn_hubert_loaded": model_manager.cn_hubert is not None,
             "speaker_verification_loaded": model_manager.speaker_verification_model is not None,
             "roberta_loaded": model_manager.roberta_model is not None,
+            "vocoders_loaded": sorted(model_manager.vocoders.keys()),
         },
         "metrics": synthesis_engine.metrics.snapshot(),
     }
@@ -1042,6 +1080,8 @@ async def openai_audio_speech_endpoint(payload: OpenAISpeechRequest, request: Re
         reference_audio_text=payload.reference_audio_text,
         reference_audio_language=payload.reference_audio_language,
         auto_load=payload.auto_load,
+        sample_steps=payload.sample_steps,
+        cfg_rate=payload.cfg_rate,
     )
 
 
@@ -1072,6 +1112,8 @@ async def vendor_tts_post_endpoint(payload: VendorTTSRequest, request: Request):
         reference_audio_text=payload.reference_audio_text,
         reference_audio_language=payload.reference_audio_language,
         auto_load=payload.auto_load,
+        sample_steps=payload.sample_steps,
+        cfg_rate=payload.cfg_rate,
     )
 
 
@@ -1089,6 +1131,8 @@ async def vendor_tts_get_endpoint(
     normalize: bool = Query(default=False),
     pause_ms: int = Query(default=0, ge=0, le=2000),
     auto_load: Optional[bool] = Query(default=None),
+    sample_steps: Optional[int] = Query(default=None, ge=1, le=64),
+    cfg_rate: Optional[float] = Query(default=None, ge=0.0, le=5.0),
 ):
     """URL-friendly GET synthesis endpoint (ideal for HTML `<audio src=...>` and quick testing)."""
     return await _execute_vendor_tts(
@@ -1105,6 +1149,8 @@ async def vendor_tts_get_endpoint(
         pause_ms=pause_ms,
         reference_id=reference_id,
         auto_load=auto_load,
+        sample_steps=sample_steps,
+        cfg_rate=cfg_rate,
     )
 
 
@@ -1113,7 +1159,8 @@ async def batch_tts_endpoint(payload: BatchTTSRequest, request: Request):
     """Synthesize multiple lines or multi-speaker dialogues, optionally merged with timestamps."""
     try:
         fmt = normalize_output_format(payload.response_format)
-        target_sr = resolve_sample_rate(fmt, payload.sample_rate)
+        if payload.sample_rate is not None:
+            resolve_sample_rate(fmt, payload.sample_rate)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1133,6 +1180,15 @@ async def batch_tts_endpoint(payload: BatchTTSRequest, request: Request):
             require_model_loaded=True,
         )
         resolved_items.append((idx, item, cleaned, ref_cfg, vk, ref_id))
+
+    native_sr = max(
+        (model_manager.get_character_sample_rate(item_vk) for _, _, _, _, item_vk, _ in resolved_items),
+        default=NATIVE_SAMPLE_RATE,
+    )
+    try:
+        target_sr = resolve_sample_rate(fmt, payload.sample_rate, native_sample_rate=native_sr)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     def _run_batch():
         t0 = time.perf_counter()
@@ -1278,11 +1334,15 @@ async def websocket_tts_endpoint(websocket: WebSocket):
             return
 
         fmt = normalize_output_format(session_format, default="pcm")
-        target_sr = resolve_sample_rate(fmt, session_sr)
         vk, ref_cfg, _ = _resolve_voice_and_reference(
             voice=session_voice,
             reference_id=session_ref_id,
             require_model_loaded=True,
+        )
+        target_sr = resolve_sample_rate(
+            fmt,
+            session_sr,
+            native_sample_rate=model_manager.get_character_sample_rate(vk),
         )
 
         for sentence in sentences:
@@ -1354,7 +1414,17 @@ async def websocket_tts_endpoint(websocket: WebSocket):
                 if msg.get("normalize") is not None:
                     session_normalize = bool(msg["normalize"])
                 fmt = normalize_output_format(session_format, default="pcm")
-                sr = resolve_sample_rate(fmt, session_sr)
+                ws_native_sr = NATIVE_SAMPLE_RATE
+                if session_voice:
+                    try:
+                        ws_vk = voice_registry.resolve_voice_key(
+                            voice_registry.parse_voice_spec(session_voice, session_ref_id)[0],
+                            auto_load_predefined=False,
+                        )
+                        ws_native_sr = model_manager.get_character_sample_rate(ws_vk)
+                    except Exception:
+                        ws_native_sr = NATIVE_SAMPLE_RATE
+                sr = resolve_sample_rate(fmt, session_sr, native_sample_rate=ws_native_sr)
                 await websocket.send_json(
                     {
                         "type": "started",
@@ -1633,7 +1703,8 @@ def create_async_tts_task_endpoint(payload: AsyncTTSTaskRequest):
     cleaned = _validate_text_input(payload.text, is_async_task=True)
     try:
         fmt = normalize_output_format(payload.response_format)
-        target_sr = resolve_sample_rate(fmt, payload.sample_rate)
+        if payload.sample_rate is not None:
+            resolve_sample_rate(fmt, payload.sample_rate)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1649,6 +1720,15 @@ def create_async_tts_task_endpoint(payload: AsyncTTSTaskRequest):
         require_model_loaded=True,
     )
 
+    try:
+        target_sr = resolve_sample_rate(
+            fmt,
+            payload.sample_rate,
+            native_sample_rate=model_manager.get_character_sample_rate(vk),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     task = task_manager.submit(
         voice_id=vk,
         reference_id=effective_ref_id,
@@ -1660,6 +1740,8 @@ def create_async_tts_task_endpoint(payload: AsyncTTSTaskRequest):
         speed=payload.speed,
         normalize=payload.normalize,
         pause_ms=payload.pause_ms,
+        sample_steps=payload.sample_steps,
+        cfg_rate=payload.cfg_rate,
     )
     return task.to_dict()
 
@@ -1736,7 +1818,15 @@ class ConvertModelRequest(BaseModel):
     pth_filter: Optional[str] = Field(default=None, description="Optional substring/glob filter for `.pth` (e.g. `e8`).")
     revision: Optional[str] = Field(default=None, description="Optional HuggingFace branch/tag/commit revision.")
     token: Optional[str] = Field(default=None, description="Optional HuggingFace access token.")
-    model_type: Literal["auto", "v2", "v2Pro", "v2ProPlus"] = Field(default="auto")
+    model_type: Literal["auto", "v2", "v2Pro", "v2ProPlus", "v4", "v5dev", "v5turbo"] = Field(default="auto")
+    base_model_path: Optional[str] = Field(
+        default=None,
+        description="Optional local pretrained base SoVITS `.pth` for merging V4/V5 LoRA checkpoints offline.",
+    )
+    vocoder_pth_path: Optional[str] = Field(
+        default=None,
+        description="Optional local 48 kHz HiFi-GAN `vocoder.pth` to bundle with V4/V5 converted artifacts.",
+    )
     verify: bool = Field(default=True, description="Validate generated ONNX files & external weight bounds.")
     verify_ort: bool = Field(default=False, description="Also load all generated ONNX models in ONNX Runtime.")
     verify_checksum: bool = Field(default=True, description="Verify SHA256SUMS for HuggingFace downloads if available.")
@@ -1772,7 +1862,7 @@ async def list_hf_checkpoints_endpoint(
 
 @app.post("/v1/convert/inspect", tags=["Model Conversion"], dependencies=[Depends(verify_api_key)])
 async def inspect_checkpoint_endpoint(payload: InspectCheckpointRequest):
-    """Inspect a local `.pth` (and optional `.ckpt`) architecture (`v2`/`v2Pro`/`v2ProPlus`) without PyTorch."""
+    """Inspect a local `.pth` (and optional `.ckpt`) architecture (`v2`/`v2Pro`/`v2ProPlus`/`v4`/`v5dev`/`v5turbo`) without PyTorch."""
     try:
         return await asyncio.to_thread(
             Internal.inspect_checkpoint,
@@ -1789,7 +1879,7 @@ async def inspect_checkpoint_endpoint(payload: InspectCheckpointRequest):
 
 @app.post("/v1/convert", tags=["Model Conversion"], dependencies=[Depends(verify_api_key)])
 async def convert_model_endpoint(payload: ConvertModelRequest):
-    """Convert GPT-SoVITS v2/v2Pro/v2ProPlus checkpoints (local files, directory, or HuggingFace repo) to Genie ONNX."""
+    """Convert GPT-SoVITS v2/v2Pro/v2ProPlus/v4/v5dev/v5turbo checkpoints to Genie ONNX."""
     if payload.load_as_voice and not payload.language:
         raise HTTPException(status_code=400, detail="'language' is required when 'load_as_voice' is specified.")
 
@@ -1806,6 +1896,8 @@ async def convert_model_endpoint(payload: ConvertModelRequest):
                 verify=payload.verify,
                 verify_ort=payload.verify_ort,
                 verify_checksum=payload.verify_checksum,
+                base_model_path=payload.base_model_path,
+                vocoder_pth_path=payload.vocoder_pth_path,
             )
         elif payload.source_dir:
             res = Internal.convert_directory(
@@ -1816,6 +1908,8 @@ async def convert_model_endpoint(payload: ConvertModelRequest):
                 model_type=payload.model_type,
                 verify=payload.verify,
                 verify_ort=payload.verify_ort,
+                base_model_path=payload.base_model_path,
+                vocoder_pth_path=payload.vocoder_pth_path,
             )
         elif payload.ckpt_path and payload.pth_path:
             res = Internal.convert_to_onnx(
@@ -1825,6 +1919,8 @@ async def convert_model_endpoint(payload: ConvertModelRequest):
                 model_type=payload.model_type,
                 verify=payload.verify,
                 verify_ort=payload.verify_ort,
+                base_model_path=payload.base_model_path,
+                vocoder_pth_path=payload.vocoder_pth_path,
             )
         else:
             raise ValueError("Provide either 'hf_repo', 'source_dir', or both 'ckpt_path' and 'pth_path'.")

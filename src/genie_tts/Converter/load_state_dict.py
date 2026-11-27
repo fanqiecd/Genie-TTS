@@ -36,11 +36,29 @@ from . import utils as _converter_utils
 logger = logging.getLogger(__name__)
 
 SOVITS_HEADER_MAP: Dict[bytes, str] = {
-    b"00": "v2",
+    b"00": "v1",
+    b"01": "v2",
+    b"02": "v3",
     b"03": "v3",
     b"04": "v4",
     b"05": "v2Pro",
     b"06": "v2ProPlus",
+    b"07": "v5dev",
+    b"08": "v5turbo",
+}
+
+SOVITS_LORA_HEADERS = frozenset({b"03", b"04", b"07", b"08"})
+
+# First-8KB MD5 hashes of official upstream pretrained SoVITS checkpoints (RVC-Boss/GPT-SoVITS process_ckpt.py)
+PRETRAINED_SOVITS_HASH_MAP: Dict[str, str] = {
+    "dc3c97e17592963677a4a1681f30c653": "v1",
+    "6642b37f3dbb1f76882b69937c95a5f3": "v2",
+    "43797be674a37c1c83ee81081941ed0f": "v3",
+    "4f26b9476d0c5033e04162c486074374": "v4",
+    "c7e9fce2223f3db685cdfa1e6368728a": "v2Pro",
+    "66b313e39455b57ab1b0bc0b239c9d0a": "v2ProPlus",
+    "c4ce1f839a0d271e41963f9fb16ade76": "v5dev",
+    "6bc5cb2a195cc8ec22b2e723cd4d6f47": "v5turbo",
 }
 
 _TORCH_STORAGE_DTYPE_MAP: Dict[str, str] = {
@@ -696,7 +714,7 @@ def extract_sovits_state_dict(payload: Any) -> Dict[str, Any]:
     if not isinstance(payload, Mapping):
         raise ValueError(f"Unexpected SoVITS checkpoint root type: {type(payload)!r}")
 
-    for candidate_key in ("weight", "model", "state_dict", "net_g"):
+    for candidate_key in ("weight", "model", "state_dict", "net_g", "generator"):
         sub = payload.get(candidate_key)
         if _looks_like_state_dict(sub):
             return _normalize_sovits_keys(sub)
@@ -799,36 +817,194 @@ def resolve_sovits_tensor(sovits_state_dict: Mapping[str, Any], onnx_key: str) -
 
 
 # ---------------------------------------------------------------------------
+# Pure-NumPy LoRA weight merging for V4 / V5 (v5dev / v5turbo)
+# ---------------------------------------------------------------------------
+
+def is_lora_state_dict(state_dict: Mapping[str, Any], payload: Any = None, header_magic: bytes = b"PK") -> bool:
+    if isinstance(payload, Mapping) and payload.get("lora_rank"):
+        return True
+    if header_magic in SOVITS_LORA_HEADERS:
+        return True
+    return any(".lora_A." in k or ".lora_B." in k for k in state_dict.keys())
+
+
+def extract_lora_rank(payload: Any, lora_state_dict: Mapping[str, Any]) -> Optional[int]:
+    if isinstance(payload, Mapping) and payload.get("lora_rank"):
+        try:
+            return int(payload["lora_rank"])
+        except (TypeError, ValueError):
+            pass
+    for k, v in lora_state_dict.items():
+        if ".lora_A." in k and k.endswith(".weight"):
+            shp = tensor_shape(v)
+            if len(shp) == 2:
+                return int(shp[0])
+    return None
+
+
+def merge_lora_state_dict(
+    base_state_dict: Mapping[str, Any],
+    lora_state_dict: Mapping[str, Any],
+    *,
+    lora_rank: Optional[int] = None,
+    lora_alpha: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Merge GPT-SoVITS PEFT LoRA weights into a base V4/V5 state dict in pure NumPy (zero PyTorch).
+
+    Upstream GPT-SoVITS uses ``LoraConfig(target_modules=["to_k", "to_q", "to_v", "to_out.0"],
+    r=lora_rank, lora_alpha=lora_rank)`` so ``scaling = lora_alpha / lora_rank`` (default ``1.0``).
+    Non-LoRA weights are overlaid lazily without materializing untouched tensors into RAM.
+    """
+    merged: Dict[str, Any] = dict(base_state_dict)
+    lora_pairs: Dict[str, Dict[str, Any]] = {}
+
+    for key, val in lora_state_dict.items():
+        if ".lora_A." in key and key.endswith(".weight"):
+            prefix = key.split(".lora_A.", 1)[0]
+            canonical = prefix.replace("cfm.base_model.model.", "cfm.") + ".weight"
+            lora_pairs.setdefault(canonical, {})["A"] = val
+            continue
+        if ".lora_B." in key and key.endswith(".weight"):
+            prefix = key.split(".lora_B.", 1)[0]
+            canonical = prefix.replace("cfm.base_model.model.", "cfm.") + ".weight"
+            lora_pairs.setdefault(canonical, {})["B"] = val
+            continue
+        # Strip PEFT wrapper prefix if any non-LoRA parameter was saved alongside LoRA
+        canonical = key.replace("cfm.base_model.model.", "cfm.").replace(".base_layer.", ".")
+        merged[canonical] = val
+
+    merged_count = 0
+    for target_key, ab in lora_pairs.items():
+        if "A" not in ab or "B" not in ab:
+            continue
+        if target_key not in merged:
+            raise KeyError(
+                f"LoRA target weight '{target_key}' not found in base pretrained checkpoint. "
+                "Verify the base model version matches this LoRA checkpoint."
+            )
+        a_arr = tensor_to_numpy(ab["A"], dtype=np.float32)  # [r, in_features]
+        b_arr = tensor_to_numpy(ab["B"], dtype=np.float32)  # [out_features, r]
+        r = int(lora_rank) if lora_rank else int(a_arr.shape[0])
+        alpha = float(lora_alpha) if lora_alpha is not None else float(r)
+        scaling = alpha / float(r) if r > 0 else 1.0
+        base_arr = tensor_to_numpy(merged[target_key], dtype=np.float32)
+        delta = (b_arr @ a_arr) * scaling
+        if delta.shape != base_arr.shape:
+            raise ValueError(
+                f"LoRA shape mismatch for '{target_key}': base={base_arr.shape}, B@A={delta.shape}"
+            )
+        merged[target_key] = np.ascontiguousarray((base_arr + delta).astype(np.float16))
+        merged_count += 1
+
+    logger.info("Merged %d LoRA weight matrices into base checkpoint (rank=%s).", merged_count, lora_rank)
+    return merged
+
+
+# ---------------------------------------------------------------------------
 # Architecture detection & inspection
 # ---------------------------------------------------------------------------
+
+def _file_head_md5(path: Optional[str]) -> Optional[str]:
+    if not path or not os.path.isfile(path):
+        return None
+    import hashlib
+
+    with open(path, "rb") as fh:
+        data = fh.read(8192)
+    return hashlib.md5(data).hexdigest()
+
+
+def _extract_config_version(config: Any) -> Optional[str]:
+    if isinstance(config, Mapping):
+        model_cfg = config.get("model")
+        if isinstance(model_cfg, Mapping) and model_cfg.get("version"):
+            return str(model_cfg["version"])
+        if config.get("version"):
+            return str(config["version"])
+    elif hasattr(config, "model") and hasattr(config.model, "version"):
+        ver = getattr(config.model, "version", None)
+        if ver:
+            return str(ver)
+    return None
+
 
 def detect_sovits_architecture(
     sovits_state_dict: Mapping[str, Any],
     header_magic: bytes = b"PK",
     config: Any = None,
+    *,
+    payload: Any = None,
+    file_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Detect exact GPT-SoVITS SoVITS architecture (`v2`, `v2Pro`, `v2ProPlus`, `v1`, `v3`, `v4`) from weights."""
+    """Detect GPT-SoVITS SoVITS architecture (`v2`, `v2Pro`, `v2ProPlus`, `v4`, `v5dev`, `v5turbo`, `v1`, `v3`)."""
     keys = set(sovits_state_dict.keys())
     issues: List[str] = []
+    cfg_version = _extract_config_version(config)
+    lora_flag = is_lora_state_dict(sovits_state_dict, payload=payload, header_magic=header_magic)
+    lora_rank = extract_lora_rank(payload, sovits_state_dict) if lora_flag else None
 
-    # 1. Check v3/v4 (CFM / DiT vocoder architectures)
+    # 1. Check CFM / DiT family (v3 / v4 / v5dev / v5turbo)
     has_cfm = any(k.startswith(("cfm.", "dit.")) or ".cfm." in k for k in keys)
-    if header_magic == b"03" or (has_cfm and header_magic != b"04"):
+    has_d_embed = any("d_embed.time_mlp." in k for k in keys)
+    head_md5 = _file_head_md5(file_path)
+    hash_version = PRETRAINED_SOVITS_HASH_MAP.get(head_md5) if head_md5 else None
+    header_version = SOVITS_HEADER_MAP.get(header_magic) if header_magic != b"PK" else None
+
+    if has_cfm or header_version in {"v3", "v4", "v5dev", "v5turbo"} or hash_version in {"v3", "v4", "v5dev", "v5turbo"} or cfg_version in {"v3", "v4", "v5dev", "v5turbo"}:
+        # Resolve exact version priority: official hash > explicit header magic > config.model.version > weight structure
+        resolved: Optional[str] = None
+        if hash_version in {"v3", "v4", "v5dev", "v5turbo"}:
+            resolved = hash_version
+        elif header_version in {"v3", "v4", "v5dev", "v5turbo"}:
+            resolved = header_version
+        elif cfg_version in {"v3", "v4", "v5dev", "v5turbo"}:
+            resolved = cfg_version
+        elif not lora_flag and not has_d_embed:
+            # Full v5 checkpoint (no d_embed in DiT); check filename hint for turbo vs dev
+            fname = os.path.basename(file_path).lower() if file_path else ""
+            resolved = "v5turbo" if "turbo" in fname else "v5dev"
+        else:
+            # Full v3/v4 checkpoint with d_embed; distinguish by filename or default v4 if hinted
+            fname = os.path.basename(file_path).lower() if file_path else ""
+            if "v4" in fname:
+                resolved = "v4"
+            elif "v3" in fname:
+                resolved = "v3"
+            else:
+                resolved = "v3"
+
+        sample_tensor = next(iter(sovits_state_dict.values()), None)
+        primary_dtype = tensor_dtype_name(sample_tensor) if sample_tensor is not None else "unknown"
+
+        if resolved == "v3":
+            return {
+                "model_type": "v3",
+                "supported": False,
+                "is_lora": lora_flag,
+                "lora_rank": lora_rank,
+                "sample_rate": 24000,
+                "dtype": primary_dtype,
+                "tensor_count": len(sovits_state_dict),
+                "reason": "GPT-SoVITS v3 (24kHz BigVGAN) is not yet enabled; supported architectures are v2, v2Pro, v2ProPlus, v4, v5dev, and v5turbo.",
+                "issues": ["Unsupported architecture: v3 (CFM/BigVGAN)."],
+            }
+
         return {
-            "model_type": "v3",
-            "supported": False,
-            "reason": "GPT-SoVITS v3 uses a CFM/BigVGAN diffusion vocoder; Genie ONNX currently supports v2, v2Pro, and v2ProPlus.",
-            "issues": ["Unsupported architecture: v3 (CFM/BigVGAN)."],
-        }
-    if header_magic == b"04":
-        return {
-            "model_type": "v4",
-            "supported": False,
-            "reason": "GPT-SoVITS v4 uses a 48kHz flow-matching vocoder; Genie ONNX currently supports v2, v2Pro, and v2ProPlus.",
-            "issues": ["Unsupported architecture: v4."],
+            "model_type": resolved,
+            "supported": True,
+            "reason": None,
+            "is_lora": lora_flag,
+            "lora_rank": lora_rank,
+            "has_prompt_encoder": False,
+            "use_step_embedding": resolved == "v4",
+            "sample_rate": 48000,
+            "vocoder_version": "v4" if resolved == "v4" else "v5",
+            "dtype": primary_dtype,
+            "tensor_count": len(sovits_state_dict),
+            "issues": issues,
         }
 
-    # 2. Check key structural tensors
+    # 2. Check V2-series structural tensors
     has_sv_emb = "sv_emb.weight" in keys and "ge_to512.weight" in keys
     conv_pre = sovits_state_dict.get("dec.conv_pre.weight")
     ups0 = sovits_state_dict.get("dec.ups.0.weight_v")
@@ -840,7 +1016,6 @@ def detect_sovits_architecture(
     gin_channels = int(tensor_shape(dec_cond)[1]) if dec_cond is not None and len(tensor_shape(dec_cond)) >= 2 else None
     vocab_size = int(tensor_shape(text_emb)[0]) if text_emb is not None else None
 
-    # Sample primary dtype
     sample_tensor = conv_pre or text_emb or next(iter(sovits_state_dict.values()), None)
     primary_dtype = tensor_dtype_name(sample_tensor) if sample_tensor is not None else "unknown"
 
@@ -863,24 +1038,15 @@ def detect_sovits_architecture(
     elif vocab_size == 322:
         model_type = "v1"
         supported = False
-        reason = "GPT-SoVITS v1 (322-token phoneme vocab) is not compatible with Genie v2 (732-token vocab)."
+        reason = "GPT-SoVITS v1 (322-token phoneme vocab) is not compatible with Genie v2+ (732-token vocab)."
         issues.append(reason)
     elif vocab_size == 732 or (ups_init_ch == 512 and gin_channels == 512):
         model_type = "v2"
         supported = True
         reason = None
     else:
-        # Fallback to config or header magic
-        cfg_version = None
-        if isinstance(config, Mapping):
-            model_cfg = config.get("model")
-            if isinstance(model_cfg, Mapping):
-                cfg_version = model_cfg.get("version")
-        elif hasattr(config, "model") and hasattr(config.model, "version"):
-            cfg_version = getattr(config.model, "version")
-
         model_type = str(cfg_version) if cfg_version else SOVITS_HEADER_MAP.get(header_magic, "unknown")
-        supported = model_type in {"v2", "v2Pro", "v2ProPlus"}
+        supported = model_type in {"v2", "v2Pro", "v2ProPlus", "v4", "v5dev", "v5turbo"}
         reason = None if supported else f"Unrecognized SoVITS architecture '{model_type}'."
         if reason:
             issues.append(reason)
@@ -889,7 +1055,10 @@ def detect_sovits_architecture(
         "model_type": model_type,
         "supported": supported,
         "reason": reason,
+        "is_lora": False,
+        "lora_rank": None,
         "has_prompt_encoder": has_sv_emb,
+        "sample_rate": 32000,
         "upsample_initial_channel": ups_init_ch,
         "upsample_first_kernel": ups0_kernel,
         "gin_channels": gin_channels,
@@ -905,7 +1074,13 @@ def inspect_checkpoint(pth_path: str, ckpt_path: Optional[str] = None) -> Dict[s
     with open_checkpoint(pth_path) as pth_arc:
         sovits_sd = extract_sovits_state_dict(pth_arc.payload)
         cfg = pth_arc.payload.get("config") if isinstance(pth_arc.payload, Mapping) else None
-        info = detect_sovits_architecture(sovits_sd, header_magic=pth_arc.header_magic, config=cfg)
+        info = detect_sovits_architecture(
+            sovits_sd,
+            header_magic=pth_arc.header_magic,
+            config=cfg,
+            payload=pth_arc.payload,
+            file_path=pth_path,
+        )
         info["pth_path"] = os.path.abspath(pth_path)
         info["pth_size_bytes"] = os.path.getsize(pth_path)
         info["pth_format"] = pth_arc.file_format
@@ -925,7 +1100,7 @@ def inspect_checkpoint(pth_path: str, ckpt_path: Optional[str] = None) -> Dict[s
             info["gpt_dtype"] = tensor_dtype_name(ar_pred) if ar_pred is not None else "unknown"
             if gpt_vocab is not None and gpt_vocab != 732:
                 info["supported"] = False
-                msg = f"GPT phoneme vocab size is {gpt_vocab} (expected 732 for GPT-SoVITS v2/v2Pro/v2ProPlus)."
+                msg = f"GPT phoneme vocab size is {gpt_vocab} (expected 732 for GPT-SoVITS v2/v2Pro/v2ProPlus/v4/v5)."
                 info["reason"] = msg
                 info["issues"].append(msg)
 

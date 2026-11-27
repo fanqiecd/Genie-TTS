@@ -170,9 +170,9 @@ print("🎉 Audio generation complete!")
 
 ---
 
-## 🔧 Model Conversion (Zero-PyTorch · v2 / v2Pro / v2ProPlus & Direct HuggingFace Import)
+## 🔧 Model Conversion (Zero-PyTorch · v2 / v2Pro / v2ProPlus / v4 / v5dev / v5turbo & Direct HuggingFace Import)
 
-The built-in converter uses a **pure-Python/NumPy lazy checkpoint reader** — **PyTorch is no longer required** for standard GPT-SoVITS **v2, v2Pro, and v2ProPlus** `.ckpt`/`.pth`/`.safetensors` weights (including FP16 checkpoints under 150 MB, PyTorch Lightning `state_dict` checkpoints, raw training `G_*.pth` checkpoints, and multi-epoch nested `s1/`+`s2/` HuggingFace repos such as `Moear/AzurLane-GPT-SoVITS-v2ProPlus`). Architecture is detected directly from weight tensors, with `SHA256SUMS` and post-conversion integrity checks built in:
+The built-in converter uses a **pure-Python/NumPy lazy checkpoint reader & programmatic ONNX graph builder** — **PyTorch is not required** for standard GPT-SoVITS **v2, v2Pro, v2ProPlus, v4, v5dev, and v5turbo** `.ckpt`/`.pth`/`.safetensors` weights (including FP16 checkpoints under 150 MB, PyTorch Lightning `state_dict` checkpoints, raw training `G_*.pth` checkpoints, **V4/V5 PEFT LoRA checkpoints with automatic pure-NumPy base-model merging**, **48 kHz HiFi-GAN vocoder conversion**, and multi-epoch nested `s1/`+`s2/` HuggingFace repos such as `Moear/AzurLane-GPT-SoVITS-v2ProPlus`). Architecture is detected directly from weight tensors, with `SHA256SUMS` and post-conversion integrity checks built in:
 
 ### 1. Convert Directly from a HuggingFace Repository (Selective Pair Download)
 
@@ -190,16 +190,19 @@ genie.convert_from_huggingface(
 )
 ```
 
-### 2. Convert Local Files or Nested Directories
+### 2. Convert Local Files or Nested Directories (Including V4 / V5 Full & LoRA)
 
 ```python
 import genie_tts as genie
 
-# Option A: Explicit local .ckpt + .pth paths
+# Option A: Explicit local .ckpt + .pth paths (auto-detects v2/v2Pro/v2ProPlus/v4/v5dev/v5turbo)
 genie.convert_to_onnx(
     torch_pth_path=r"<YOUR .PTH MODEL FILE>",
     torch_ckpt_path=r"<YOUR .CKPT CHECKPOINT FILE>",
     output_dir=r"<ONNX MODEL OUTPUT DIRECTORY>",
+    # Optional for offline V4/V5 LoRA merging or bundling a local 48 kHz vocoder:
+    # base_model_path=r"./s2Gv5turbo.pth",
+    # vocoder_pth_path=r"./vocoder.pth",
 )
 
 # Option B: Recursive directory discovery (supports nested s1/ + s2/ folders)
@@ -208,6 +211,9 @@ genie.convert_directory(
     output_dir=r"./CharacterModels/azurlane_jp",
     ckpt_filter="e12",
 )
+
+# Option C: Standalone 48 kHz HiFi-GAN vocoder conversion (optional; auto-downloaded & cached on first V4/V5 load)
+genie.convert_vocoder(r"./vocoder.pth", r"./GenieData/Vocoders/v5")
 ```
 
 ### 3. CLI (`genie-convert` / `python -m genie_tts.Converter`)
@@ -223,11 +229,22 @@ python -m genie_tts.Converter \
   --output ./CharacterModels/azurlane_zh \
   --verify-ort
 
+# Convert a V4 / V5 (v5turbo / v5dev) LoRA checkpoint with optional offline base weights
+python -m genie_tts.Converter \
+  --ckpt ./my_v5turbo.ckpt \
+  --pth ./my_v5turbo_lora.pth \
+  --base-model ./s2Gv5turbo.pth \
+  --output ./CharacterModels/my_v5turbo \
+  --verify-ort
+
+# Convert a standalone V4/V5 48 kHz HiFi-GAN vocoder.pth
+python -m genie_tts.Converter --vocoder-only ./vocoder.pth --output ./GenieData/Vocoders/v5
+
 # Instantly inspect local checkpoint architecture
 python -m genie_tts.Converter --inspect ./model.pth
 ```
 
-> Also available via FastAPI (`GET /v1/convert/hf`, `POST /v1/convert/inspect`, and `POST /v1/convert` with optional `load_as_voice` hot-loading). PyTorch is only needed as a fallback for legacy pre-1.6 non-ZIP pickle checkpoints.
+> Also available via FastAPI (`GET /v1/convert/hf`, `POST /v1/convert/inspect`, and `POST /v1/convert` with optional `base_model_path`, `vocoder_pth_path`, and `load_as_voice` hot-loading). V4/V5 voices output native **48 kHz** audio automatically (`v5turbo` defaults to 4-step CFM for fast CPU inference; `v4` defaults to 8 steps; `v5dev` defaults to 32 steps with CFG 1.30), with optional per-request `sample_steps` / `cfg_rate` overrides. PyTorch is only needed as a fallback for legacy pre-1.6 non-ZIP pickle checkpoints.
 
 ---
 
@@ -345,6 +362,8 @@ curl -X POST http://127.0.0.1:8000/tts \
 | `GENIE_DOWNLOAD_ROBERTA` / `GENIE_ROBERTA_VARIANT` / `GENIE_ROBERTA_PRECISION` | `1` / `fp16` / `int8` | Optional Chinese RoBERTa download toggle, variant (`fp16` = half disk), and runtime quantization (`int8` = ~4x less RAM) |
 | `GENIE_LANGS` *(build arg)* | `all` | Language G2P packs bundled in image (`all` or subset like `zh,en` for `:slim`, ~180MB smaller) |
 | `GENIE_T2S_PRECISION` | `int8` | T2S CPU optimization mode: `int8` (fused Transformer + `DynamicQuantizeMatMul`), `fp32` (lossless fused), or `raw` |
+| `GENIE_CFM_PRECISION` | `int8` | V4/V5 CFM DiT CPU optimization mode: `int8` (`DynamicQuantizeMatMul` + fused `MultiHeadAttention`) or `fp32` |
+| `GENIE_CFM_STEPS` / `GENIE_CFM_CFG_RATE` | *(per model)* | Global override for V4/V5 CFM ODE sampling steps (defaults: `v5turbo=4`, `v4=8`, `v5dev=32`) and CFG rate (`v5dev=1.30`, others `0.0`) |
 | `GENIE_FOLD_VITS_WEIGHT_NORM` | `1` | Lossless load-time folding of VITS `weight_norm` layers (`1`/`0`) |
 | `GENIE_ORT_INTRA_THREADS` / `GENIE_ORT_T2S_STAGE_THREADS` | *(auto)* | Optional ORT thread count overrides (auto-tuned to physical cores & cgroup CPU limits) |
 | `HF_ENDPOINT` | `https://huggingface.co` | HuggingFace endpoint (set `https://hf-mirror.com` for China mirror) |
@@ -359,8 +378,9 @@ curl -X POST http://127.0.0.1:8000/tts \
 
 * [x] **🚀 Model Compatibility**
 
-    * [x] Support for `V2ProPlus`.
-    * [ ] Support for `V3`, `V4`, and more.
+    * [x] Support for `V2`, `V2Pro`, and `V2ProPlus`.
+    * [x] Support for `V4`, `V5dev`, and `V5turbo` (zero-PyTorch conversion, LoRA merging, 48 kHz HiFi-GAN, INT8 CPU DiT).
+    * [ ] Support for legacy `V3` (24 kHz BigVGAN) and future versions.
 
 * [x] **📦 Easy Deployment**
 

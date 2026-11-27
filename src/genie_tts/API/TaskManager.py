@@ -32,6 +32,8 @@ class SynthesisTask:
     speed: float
     normalize: bool
     pause_ms: int
+    sample_steps: Optional[int] = None
+    cfg_rate: Optional[float] = None
     status: str = "queued"  # queued | processing | completed | failed | cancelled
     total_sentences: int = 0
     completed_sentences: int = 0
@@ -205,6 +207,8 @@ class TaskManager:
         speed: float = 1.0,
         normalize: bool = False,
         pause_ms: int = 0,
+        sample_steps: Optional[int] = None,
+        cfg_rate: Optional[float] = None,
     ) -> SynthesisTask:
         sentences = split_text_sentences(text, split_sentence=split_sentence)
         if not sentences:
@@ -223,6 +227,9 @@ class TaskManager:
             speed=speed,
             normalize=normalize,
             pause_ms=pause_ms,
+            sample_steps=sample_steps,
+            cfg_rate=cfg_rate,
+            effective_sample_rate=int(sample_rate) if sample_rate is not None else 32000,
             total_sentences=len(sentences),
         )
         with self._lock:
@@ -282,6 +289,8 @@ class TaskManager:
                     speed=task.speed,
                     normalize=task.normalize,
                     pause_ms=task.pause_ms,
+                    sample_steps=task.sample_steps,
+                    cfg_rate=task.cfg_rate,
                     cancel_event=task.cancel_event,
                     on_sentence_done=on_progress,
                 )

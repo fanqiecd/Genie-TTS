@@ -363,6 +363,14 @@ def get_t2s_precision() -> str:
     return T2S_PRECISION_INT8
 
 
+def get_cfm_precision() -> str:
+    """Resolve configured V4/V5 CFM DiT precision mode: 'int8' (default, ~3.8x less RAM) or 'fp32'."""
+    val = os.getenv("GENIE_CFM_PRECISION", T2S_PRECISION_INT8).strip().lower()
+    if val in {"fp32", "float32", "raw", "off", "none", "disabled", "0"}:
+        return T2S_PRECISION_FP32
+    return T2S_PRECISION_INT8
+
+
 def should_fold_vits_weight_norm() -> bool:
     return os.getenv("GENIE_FOLD_VITS_WEIGHT_NORM", "1").strip().lower() not in {"0", "false", "no", "off"}
 
@@ -1238,3 +1246,30 @@ def optimize_generic_linear_int8_proto(
         model_proto.graph.initializer.extend(new_inits)
 
     return model_proto, quantized_ops
+
+
+def optimize_cfm_dit_proto(
+    model_proto: onnx.ModelProto,
+    fp16_arr: Optional[np.ndarray],
+    precision: Optional[str] = None,
+    external_initializers: Optional[Dict[str, np.ndarray]] = None,
+    min_elements: int = 4096,
+) -> Tuple[onnx.ModelProto, int]:
+    """Optimize a GPT-SoVITS V4/V5 CFM DiT ONNX graph for CPU via per-column INT8 DynamicQuantizeMatMul."""
+    mode = precision or get_cfm_precision()
+    if mode == T2S_PRECISION_INT8:
+        return optimize_generic_linear_int8_proto(
+            model_proto,
+            fp16_arr=fp16_arr,
+            external_initializers=external_initializers,
+            min_elements=min_elements,
+        )
+    ext_slices = _extract_external_slices(model_proto)
+    _materialize_remaining_external_data(
+        model_proto,
+        ext_slices,
+        fp16_arr,
+        set(),
+        external_initializers=external_initializers,
+    )
+    return model_proto, 0

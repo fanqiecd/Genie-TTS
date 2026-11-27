@@ -126,6 +126,36 @@ ROBERTA_MODEL_DIR: str = os.getenv(
     f"{GENIE_DATA_DIR}/RoBERTa"
 )
 
+VOCODER_MODELS_DIR: str = os.getenv(
+    "VOCODER_MODELS_DIR",
+    f"{GENIE_DATA_DIR}/Vocoders"
+)
+
+
+def ensure_vocoder_onnx(version: str = "v5") -> tuple[str, str]:
+    """Locate or lazily download+convert the shared 48kHz HiFi-GAN vocoder for V4 or V5."""
+    canon = "v4" if version.strip().lower() == "v4" else "v5"
+    target_dir = os.path.join(VOCODER_MODELS_DIR, canon)
+    onnx_path = os.path.join(target_dir, "vocoder_fp32.onnx")
+    bin_path = os.path.join(target_dir, "vocoder_fp16.bin")
+    if os.path.isfile(onnx_path) and os.path.isfile(bin_path):
+        return onnx_path, bin_path
+
+    env_pth = os.getenv(f"GENIE_{canon.upper()}_VOCODER_PTH", "").strip()
+    if env_pth and os.path.isfile(env_pth):
+        pth_path = env_pth
+    else:
+        from huggingface_hub import hf_hub_download
+
+        rel_file = f"gsv-{canon}-pretrained/vocoder.pth"
+        print(f"Downloading shared 48kHz HiFi-GAN vocoder ({canon}) from lj1995/GPT-SoVITS/{rel_file}...")
+        pth_path = hf_hub_download(repo_id="lj1995/GPT-SoVITS", filename=rel_file, repo_type="model")
+
+    from ..Converter.v4.Converter import convert_vocoder
+
+    convert_vocoder(pth_path, target_dir)
+    return onnx_path, bin_path
+
 if not os.path.exists(GENIE_DATA_DIR) or not os.path.exists(HUBERT_MODEL_DIR) or not os.path.exists(SV_MODEL):
     auto_download = os.getenv("GENIE_AUTO_DOWNLOAD", "").strip().lower()
     if auto_download in {"1", "true", "yes", "y"}:
