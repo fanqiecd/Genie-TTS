@@ -61,13 +61,21 @@ COPY pyproject.toml LICENSE README.md ./
 COPY src/ ./src/
 RUN pip install --no-deps --no-compile .
 
-# Best-effort pre-download of NLTK cmudict only when Korean G2P (g2pk2) is enabled
+# Best-effort pre-download of NLTK data into root-owned /opt/nltk_data:
+# - averaged_perceptron_tagger_eng (when en/all enabled): avoids NLTK >=3.9 pathsec
+#   refusing bind-mounted non-root GenieData/G2P/EnglishG2P directories.
+# - cmudict (when ko/all enabled): required by g2pk2.
 RUN mkdir -p /opt/nltk_data && \
     LANGS=",$(echo "${GENIE_LANGS}" | tr '[:upper:]' '[:lower:]' | tr -d ' '),"; \
     case "${LANGS}" in \
+        *,all,*|*,en,*|*,english,*) \
+            python -c "import nltk; nltk.download('averaged_perceptron_tagger_eng', download_dir='/opt/nltk_data', quiet=True)" || true ;; \
+    esac; \
+    case "${LANGS}" in \
         *,all,*|*,ko,*|*,kr,*|*,korean,*) \
             python -c "import nltk; nltk.download('cmudict', download_dir='/opt/nltk_data', quiet=True)" || true ;; \
-    esac
+    esac; \
+    chmod -R a+rX,go-w /opt/nltk_data
 
 # Strip build-only tools, test fixtures (~11MB onnx/backend/test), static libs, headers, and bytecode
 RUN pip uninstall -y pip wheel && \

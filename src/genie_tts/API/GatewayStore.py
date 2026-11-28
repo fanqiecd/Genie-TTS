@@ -849,7 +849,7 @@ def scan_local_character_models(
             return
         seen_dirs.add(norm)
         loaded_as = norm_loaded.get(norm)
-        slug = rel_name.split(os.sep)[0].strip().lower()
+        slug = rel_name.replace("\\", "/").split("/")[-1].strip().lower()
         discovered.append(
             {
                 "dir_name": rel_name.replace("\\", "/"),

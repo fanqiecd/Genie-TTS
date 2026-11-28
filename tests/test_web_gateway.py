@@ -224,15 +224,23 @@ class TestGatewayStoreAndScanner:
         _touch_v2_dir(root / "char_v2pp", with_prompt_encoder=True)
         _touch_v5_dir(root / "char_v4", model_type="v4")
         _touch_v5_dir(root / "nested" / "char_v5t" / "tts_models", model_type="v5turbo")
+        _touch_v2_dir(root / "v2ProPlus" / "azurlane-ja" / "tts_models", with_prompt_encoder=True)
+        _touch_v2_dir(root / "v2ProPlus" / "azurlane-zh" / "tts_models", with_prompt_encoder=True)
         (root / "not_a_model").mkdir(parents=True)
 
         found = scan_local_character_models(str(root))
         by_type = {item["model_type"]: item for item in found}
+        by_slug = {item["suggested_voice_id"]: item for item in found}
         assert set(by_type.keys()) == {"v2", "v2ProPlus", "v4", "v5turbo"}
         assert by_type["v2"]["sample_rate"] == 32000
         assert by_type["v2ProPlus"]["sample_rate"] == 32000
         assert by_type["v4"]["sample_rate"] == 48000
         assert by_type["v5turbo"]["sample_rate"] == 48000
+        # Nested version buckets like v2ProPlus/<name>/tts_models must use the leaf folder name
+        assert "char_v5t" in by_slug
+        assert "azurlane-ja" in by_slug
+        assert "azurlane-zh" in by_slug
+        assert "v2proplus" not in by_slug
 
 
 # ---------------------------------------------------------------------------
