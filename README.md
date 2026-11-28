@@ -299,23 +299,16 @@ with client.audio.speech.with_streaming_response.create(
 
 ## 🐳 Docker Deployment (Low-Cost 1GB–2GB VPS Ready)
 
-Genie-TTS provides a slim multi-stage CPU `Dockerfile`, standard `docker-compose.yml`, and low-memory `docker-compose.lite.yml` for both `linux/amd64` and `linux/arm64`:
+Genie-TTS provides a compact multi-stage CPU `Dockerfile` and `docker-compose.yml` for both `linux/amd64` and `linux/arm64`:
 
-- **`ghcr.io/fanqiecd/genie-tts:latest`**: Full 4-language image (`zh,en,ja,ko`), stripped of `hf_xet`, `sounddevice`, `watchfiles`, `pip`/`wheel`, `onnx/backend/test`, and bytecode.
-- **`ghcr.io/fanqiecd/genie-tts:slim`**: Ultra-lightweight Chinese+English image (`GENIE_LANGS=zh,en`), omitting Japanese/Korean MeCab dictionaries (~180MB smaller).
+- **`ghcr.io/fanqiecd/genie-tts:latest`**: Full 4-language image (`zh,en,ja,ko`), stripped of `hf_xet`, `sounddevice`, `watchfiles`, `pip`/`wheel`, `onnx/backend/test`, and bytecode, with low-memory resident defaults enabled.
 
 ### Quick Start
 
 ```bash
-# Option A: Full 4-language image (low-memory resident defaults enabled)
+# Pull and start the full 4-language image (low-memory resident defaults enabled)
 cp .env.example .env
 docker compose pull && docker compose up -d
-
-# Option B: Ultra-lightweight 1C/1GB - 2C/2GB VPS preset (:slim image, skips RoBERTa)
-docker compose -f docker-compose.lite.yml pull && docker compose -f docker-compose.lite.yml up -d
-
-# Or build locally with only the languages you need (e.g. GENIE_LANGS=zh,en)
-# GENIE_LANGS=zh,en docker compose up -d --build
 
 # Check service health and live RSS memory
 curl http://127.0.0.1:8000/v1/status
@@ -361,7 +354,7 @@ curl -X POST http://127.0.0.1:8000/tts \
 | `GENIE_TASK_MAX_MEMORY_MB` | `64` (`low`) / `256` | RAM ceiling (MB) for completed async task audio payloads |
 | `GENIE_AUTO_DOWNLOAD` | `1` | Auto-download `GenieData` on first startup if empty |
 | `GENIE_DOWNLOAD_ROBERTA` / `GENIE_ROBERTA_VARIANT` / `GENIE_ROBERTA_PRECISION` | `1` / `fp16` / `int8` | Optional Chinese RoBERTa download toggle, variant (`fp16` = half disk), and runtime quantization (`int8` = ~4x less RAM) |
-| `GENIE_LANGS` *(build arg)* | `all` | Language G2P packs bundled in image (`all` or subset like `zh,en` for `:slim`, ~180MB smaller) |
+| `GENIE_LANGS` *(build arg)* | `all` | Language G2P packs bundled when building locally (`all` by default; optional subset e.g. `zh,en`) |
 | `GENIE_ADMIN_PASSWORD` | *(empty = local open)* | Admin unlock password for Web Gateway management tabs (keys, model load/convert, logs); leave empty for local/LAN open access |
 | `GENIE_ALLOW_GUEST_PLAYGROUND` / `GENIE_GATEWAY_DB_PATH` | `1` / `GenieData/gateway.db` | Toggle guest online trial when `GENIE_ADMIN_PASSWORD` is set; SQLite path for keys, settings, and request logs |
 | `GENIE_T2S_PRECISION` | `int8` | T2S CPU optimization mode: `int8` (fused Transformer + `DynamicQuantizeMatMul`), `fp32` (lossless fused), or `raw` |

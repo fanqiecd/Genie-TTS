@@ -293,23 +293,16 @@ with client.audio.speech.with_streaming_response.create(
 
 ## 🐳 Docker 部署（含 1GB–2GB 低配服务器常驻方案）
 
-Genie-TTS 提供多阶段精简构建的 CPU `Dockerfile`、标准 `docker-compose.yml` 与低配专用 `docker-compose.lite.yml`，支持 `linux/amd64` 与 `linux/arm64` 双架构：
+Genie-TTS 提供多阶段精简构建的 CPU `Dockerfile` 与 `docker-compose.yml`，支持 `linux/amd64` 与 `linux/arm64` 双架构：
 
-- **`ghcr.io/fanqiecd/genie-tts:latest`**：完整中/英/日/韩四语种（已剔除 `hf_xet`、`sounddevice`、`watchfiles`、`pip`/`wheel`、`onnx/backend/test` 与冗余字节码）。
-- **`ghcr.io/fanqiecd/genie-tts:slim`**：中英双语超轻量镜像（按需构建 `GENIE_LANGS=zh,en`，跳过日语/韩语大型 MeCab 词典，再省 ~180MB 镜像体积）。
+- **`ghcr.io/fanqiecd/genie-tts:latest`**：完整中/英/日/韩四语种（已剔除 `hf_xet`、`sounddevice`、`watchfiles`、`pip`/`wheel`、`onnx/backend/test` 与冗余字节码，默认开启低内存常驻优化）。
 
 ### 快速启动
 
 ```bash
-# 方式 A：标准部署（四语种全功能，默认已开启低内存常驻优化）
+# 拉取并启动完整四语种镜像（默认已开启低内存常驻优化）
 cp .env.example .env
 docker compose pull && docker compose up -d
-
-# 方式 B：低配服务器超轻量常驻（1C/1GB - 2C/2GB VPS 推荐，拉取 :slim 镜像并跳过 RoBERTa）
-docker compose -f docker-compose.lite.yml pull && docker compose -f docker-compose.lite.yml up -d
-
-# 或本地按需仅打包指定语种（例如仅中英：GENIE_LANGS=zh,en）
-# GENIE_LANGS=zh,en docker compose up -d --build
 
 # 检查服务健康状态与实时 RSS 内存
 curl http://127.0.0.1:8000/v1/status
@@ -355,7 +348,7 @@ curl -X POST http://127.0.0.1:8000/tts \
 | `GENIE_TASK_MAX_MEMORY_MB` | `64` (`low`) / `256` | 异步长文本任务结果音频在内存中的总占用上限（MB） |
 | `GENIE_AUTO_DOWNLOAD` | `1` | 挂载目录为空时自动下载 `GenieData` |
 | `GENIE_DOWNLOAD_ROBERTA` / `GENIE_ROBERTA_VARIANT` / `GENIE_ROBERTA_PRECISION` | `1` / `fp16` / `int8` | 中文 RoBERTa 开关、下载精度（`fp16` 省一半磁盘）与运行量化精度（`int8` 省约 4x 内存）；低配可设 `GENIE_DOWNLOAD_ROBERTA=0` |
-| `GENIE_LANGS` *(构建参数)* | `all` | 镜像内打包语种：`all` 或子集如 `zh,en`（`:slim` 镜像默认值，约小 180MB） |
+| `GENIE_LANGS` *(构建参数)* | `all` | 本地自构建时打包语种（默认 `all` 四语种，按需可指定子集如 `zh,en`） |
 | `GENIE_ADMIN_PASSWORD` | *(空 = 本地开放)* | Web 网关管理口令（设置后锁定密钥管理、模型加载/转换与日志页；本地或内网自用可留空） |
 | `GENIE_ALLOW_GUEST_PLAYGROUND` / `GENIE_GATEWAY_DB_PATH` | `1` / `GenieData/gateway.db` | 开启管理口令后是否允许访客免密在线试听；SQLite 密钥与日志落盘路径 |
 | `GENIE_T2S_PRECISION` | `int8` | T2S CPU 优化模式：`int8`（默认，融合 Transformer + `DynamicQuantizeMatMul`）、`fp32`（无损融合）或 `raw` |

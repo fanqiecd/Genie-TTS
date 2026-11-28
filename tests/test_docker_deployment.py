@@ -68,12 +68,7 @@ class TestDockerDeploymentArtifacts:
         for mount in ["/app/GenieData", "/app/CharacterModels", "/app/ReferenceAudios", "/app/Output", "/app/hf_cache"]:
             assert any(v.endswith(f":{mount}") for v in vols)
         assert "healthcheck" in svc
-
-        lite = yaml.safe_load((REPO_ROOT / "docker-compose.lite.yml").read_text(encoding="utf-8"))
-        lite_svc = lite["services"]["genie-tts"]
-        assert ":slim" in lite_svc["image"]
-        assert lite_svc["environment"]["GENIE_MEMORY_PROFILE"] == "low"
-        assert lite_svc["environment"]["MALLOC_ARENA_MAX"] == "2"
+        assert not (REPO_ROOT / "docker-compose.lite.yml").exists()
 
     def test_dockerignore_and_env_example_exist(self):
         dockerignore = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
@@ -94,10 +89,7 @@ class TestDockerDeploymentArtifacts:
         assert job["permissions"]["packages"] == "write"
         build_step = next(s for s in job["steps"] if "docker/build-push-action" in s.get("uses", ""))
         assert "linux/amd64,linux/arm64" in build_step["with"]["platforms"]
-        slim_job = wf["jobs"]["build-and-push-slim"]
-        assert slim_job["permissions"]["packages"] == "write"
-        slim_build = next(s for s in slim_job["steps"] if "docker/build-push-action" in s.get("uses", ""))
-        assert "GENIE_LANGS=zh,en" in slim_build["with"]["build-args"]
+        assert "build-and-push-slim" not in wf["jobs"]
 
 
 class TestDockerServerAndDownloadHooks:
