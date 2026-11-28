@@ -2,6 +2,7 @@
 
 import { apiJson, copyText, esc, formatNumber, formatTime } from "/webui/api.js";
 import { closeModal, openDynamicModal, refreshAuthAndModels, showToast } from "/webui/app.js";
+import { ICONS } from "/webui/icons.js";
 import { t } from "/webui/i18n.js";
 
 let rootEl = null;
@@ -14,20 +15,21 @@ export function mountKeys(container) {
     <div class="card">
       <div class="card-header">
         <div>
-          <h2 class="card-title">${esc(t("keys.title"))}</h2>
+          <div class="card-title-row">
+            <span class="card-title-icon">${ICONS.key}</span>
+            <h2 class="card-title">${esc(t("keys.title"))}</h2>
+          </div>
           <p class="card-subtitle">${esc(t("keys.subtitle"))}</p>
         </div>
-        <button class="btn btn-sm btn-outline" type="button" id="kyRefreshBtn">${esc(t("common.refresh"))}</button>
+        <button class="btn btn-sm btn-outline" type="button" id="kyRefreshBtn">${ICONS.refresh}<span>${esc(t("common.refresh"))}</span></button>
       </div>
 
-      <div id="kyAuthNote" class="inline-ok" style="margin-bottom:14px;"></div>
+      <div id="kyAuthNote" class="inline-ok"></div>
 
-      <form id="kyCreateForm" class="toolbar" style="margin-bottom:14px;">
-        <div class="toolbar-filters">
-          <input id="kyNameInput" type="text" maxlength="80" required placeholder="${esc(t("keys.namePlaceholder"))}">
-          <input id="kyRpmInput" type="number" min="0" max="6000" value="0" style="max-width:170px;" placeholder="${esc(t("keys.rpmPlaceholder"))}" title="${esc(t("keys.rpmPlaceholder"))}">
-        </div>
-        <button class="btn btn-primary btn-sm" type="submit" id="kyCreateBtn">${esc(t("keys.create"))}</button>
+      <form id="kyCreateForm" class="create-bar">
+        <input id="kyNameInput" type="text" maxlength="80" required style="flex:1;min-width:210px;" placeholder="${esc(t("keys.namePlaceholder"))}">
+        <input id="kyRpmInput" type="number" min="0" max="6000" value="0" style="width:165px;" placeholder="${esc(t("keys.rpmPlaceholder"))}" title="${esc(t("keys.rpmPlaceholder"))}">
+        <button class="btn btn-primary" type="submit" id="kyCreateBtn">${ICONS.plus}<span>${esc(t("keys.create"))}</span></button>
       </form>
 
       <div class="table-wrap">
@@ -48,8 +50,8 @@ export function mountKeys(container) {
       </div>
     </div>
 
-    <div class="card" id="kyEnvCard" hidden>
-      <div class="card-header">
+    <div class="card card-compact" id="kyEnvCard" hidden>
+      <div class="card-header" style="margin-bottom:12px;">
         <h3 class="card-title">${esc(t("keys.envTitle"))}</h3>
       </div>
       <div class="table-wrap">
@@ -66,6 +68,7 @@ export function mountKeys(container) {
   rootEl.querySelector("#kyRefreshBtn").addEventListener("click", refreshKeys);
   rootEl.querySelector("#kyCreateForm").addEventListener("submit", handleCreateKey);
   rootEl.querySelector("#kyTableBody").addEventListener("click", handleTableClick);
+  rootEl.querySelector("#kyTableBody").addEventListener("change", handleTableChange);
 }
 
 export async function refreshKeys() {
@@ -81,6 +84,7 @@ export async function refreshKeys() {
       note.textContent = t("keys.authActive");
     } else {
       note.className = "inline-error";
+      note.style.marginBottom = "12px";
       note.textContent = t("keys.authOpen");
     }
 
@@ -94,7 +98,7 @@ export async function refreshKeys() {
           (ek) => `
           <tr>
             <td>${esc(ek.name)}</td>
-            <td class="mono">${esc(ek.key_prefix)}</td>
+            <td><span class="key-code">${esc(ek.key_prefix)}</span></td>
             <td><span class="tag tag-ok">ENV</span></td>
           </tr>`
         )
@@ -124,22 +128,28 @@ function renderKeyRows() {
           <td><strong>${esc(k.name)}</strong></td>
           <td>
             <div class="key-cell">
-              <span>${esc(displayVal)}</span>
-              <button class="btn btn-xs btn-ghost" type="button" data-toggle-reveal="${esc(k.id)}">${esc(shown ? t("keys.hide") : t("keys.show"))}</button>
-              <button class="btn btn-xs btn-outline" type="button" data-copy-key="${esc(k.id)}">${esc(t("common.copy"))}</button>
+              <span class="key-code">${esc(displayVal)}</span>
+              <button class="btn btn-icon btn-ghost" type="button" data-toggle-reveal="${esc(k.id)}" title="${esc(shown ? t("keys.hide") : t("keys.show"))}">
+                ${shown ? ICONS.eyeOff : ICONS.eye}
+              </button>
+              <button class="btn btn-icon btn-outline" type="button" data-copy-key="${esc(k.id)}" title="${esc(t("common.copy"))}">
+                ${ICONS.copy}
+              </button>
             </div>
           </td>
           <td class="mono">${esc(rpmLabel)}</td>
           <td class="mono">${formatNumber(k.request_count)} / ${formatNumber(k.char_count)}</td>
-          <td class="mono">${esc(formatTime(k.last_used_at))}</td>
+          <td class="mono" style="color:var(--text-muted);">${esc(formatTime(k.last_used_at))}</td>
           <td>
-            <span class="tag ${k.enabled ? "tag-ok" : "tag-warn"}">${esc(k.enabled ? t("common.enabled") : t("common.disabled"))}</span>
+            <label class="switch-label">
+              <input class="switch-input" type="checkbox" data-switch-key="${esc(k.id)}" ${k.enabled ? "checked" : ""}>
+              <span>${esc(k.enabled ? t("common.enabled") : t("common.disabled"))}</span>
+            </label>
           </td>
           <td>
             <div class="btn-row">
-              <button class="btn btn-xs btn-outline" type="button" data-edit-key="${esc(k.id)}">${esc(t("common.edit"))}</button>
-              <button class="btn btn-xs btn-outline" type="button" data-toggle-key="${esc(k.id)}">${esc(k.enabled ? t("common.disabled") : t("common.enabled"))}</button>
-              <button class="btn btn-xs btn-danger" type="button" data-del-key="${esc(k.id)}">${esc(t("common.delete"))}</button>
+              <button class="btn btn-icon btn-outline" type="button" data-edit-key="${esc(k.id)}" title="${esc(t("common.edit"))}">${ICONS.edit}</button>
+              <button class="btn btn-icon btn-danger" type="button" data-del-key="${esc(k.id)}" title="${esc(t("common.delete"))}">${ICONS.trash}</button>
             </div>
           </td>
         </tr>`;
@@ -177,6 +187,26 @@ async function handleCreateKey(e) {
   }
 }
 
+async function handleTableChange(e) {
+  const sw = e.target.closest("[data-switch-key]");
+  if (!sw) return;
+  const item = cachedKeys.find((k) => k.id === sw.dataset.switchKey);
+  if (!item) return;
+  sw.disabled = true;
+  try {
+    await apiJson(`/gateway/admin/keys/${encodeURIComponent(item.id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: sw.checked }),
+    });
+    await refreshKeys();
+  } catch (err) {
+    sw.checked = !sw.checked;
+    showToast(err.message, "err");
+  } finally {
+    sw.disabled = false;
+  }
+}
+
 async function handleTableClick(e) {
   const revealBtn = e.target.closest("[data-toggle-reveal]");
   if (revealBtn) {
@@ -192,23 +222,11 @@ async function handleTableClick(e) {
     const item = cachedKeys.find((k) => k.id === copyBtn.dataset.copyKey);
     if (item?.key_value) {
       await copyText(item.key_value);
+      copyBtn.innerHTML = ICONS.check;
       showToast(t("common.copied"), "ok");
-    }
-    return;
-  }
-
-  const toggleBtn = e.target.closest("[data-toggle-key]");
-  if (toggleBtn) {
-    const item = cachedKeys.find((k) => k.id === toggleBtn.dataset.toggleKey);
-    if (!item) return;
-    try {
-      await apiJson(`/gateway/admin/keys/${encodeURIComponent(item.id)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ enabled: !item.enabled }),
-      });
-      await refreshKeys();
-    } catch (err) {
-      showToast(err.message, "err");
+      setTimeout(() => {
+        copyBtn.innerHTML = ICONS.copy;
+      }, 1300);
     }
     return;
   }

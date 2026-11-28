@@ -1,11 +1,20 @@
 /* Available Models Catalog, Local Discovery, Reference Manager & Model Converter View */
 
-import { apiJson, esc } from "/webui/api.js";
+import { apiJson, esc, isV4V5Model } from "/webui/api.js";
 import { closeModal, getState, openDynamicModal, refreshAuthAndModels, showToast, switchTab } from "/webui/app.js";
+import { ICONS } from "/webui/icons.js";
 import { t } from "/webui/i18n.js";
 
 let rootEl = null;
 let previewAudio = null;
+
+function archShortCode(modelType) {
+  const m = String(modelType || "v2").toLowerCase();
+  if (m.startsWith("v5")) return "V5";
+  if (m === "v4") return "V4";
+  if (m === "v2proplus" || m === "v2pro") return "2P";
+  return "V2";
+}
 
 export function mountModels(container) {
   rootEl = container;
@@ -13,18 +22,24 @@ export function mountModels(container) {
     <div class="card">
       <div class="card-header">
         <div>
-          <h2 class="card-title">${esc(t("models.title"))}</h2>
+          <div class="card-title-row">
+            <span class="card-title-icon">${ICONS.boxes}</span>
+            <h2 class="card-title">${esc(t("models.title"))}</h2>
+          </div>
           <p class="card-subtitle">${esc(t("models.subtitle"))}</p>
         </div>
         <div class="btn-row">
-          <button class="btn btn-sm btn-outline" type="button" id="mdRefreshBtn">${esc(t("common.refresh"))}</button>
-          <button class="btn btn-sm btn-primary" type="button" id="mdConvertBtn" hidden>${esc(t("models.convertBtn"))}</button>
+          <button class="btn btn-sm btn-outline" type="button" id="mdRefreshBtn">${ICONS.refresh}<span>${esc(t("common.refresh"))}</span></button>
+          <button class="btn btn-sm btn-primary" type="button" id="mdConvertBtn" hidden>${ICONS.plus}<span>${esc(t("models.convertBtn").replace(/^\+\s*/, ""))}</span></button>
         </div>
       </div>
 
       <div class="toolbar">
         <div class="toolbar-filters">
-          <input id="mdSearch" type="search" placeholder="${esc(t("models.search"))}">
+          <div class="search-box">
+            <span class="search-box-icon">${ICONS.search}</span>
+            <input id="mdSearch" class="search-input" type="search" placeholder="${esc(t("models.search"))}">
+          </div>
           <select id="mdStatusFilter">
             <option value="all">${esc(t("models.filterAll"))}</option>
             <option value="loaded">${esc(t("models.filterReady"))}</option>
@@ -95,6 +110,7 @@ function renderModelGrid() {
 
   grid.innerHTML = filtered
     .map((m) => {
+      const v4v5 = isV4V5Model(m.model_type);
       const statusBadge = m.ready
         ? `<span class="tag tag-ok">${esc(t("models.statusReady"))}</span>`
         : m.loaded
@@ -104,21 +120,20 @@ function renderModelGrid() {
             : `<span class="tag">${esc(t("models.statusPredef"))}</span>`;
 
       const srLabel = `${Math.round((m.sample_rate || 32000) / 1000)} kHz`;
-      const archClass = String(m.model_type || "").toLowerCase().startsWith("v5") || m.model_type === "v4" ? "tag-accent" : "";
       const refs = m.references || [];
       const refHtml = refs.length
         ? `<div class="ref-chips">${refs
             .slice(0, 6)
             .map(
               (r) =>
-                `<button class="ref-chip" type="button" data-play-ref="${esc(r.audio_url)}" title="${esc(t("studio.previewRef"))}">▶ ${esc(r.display_name || r.reference_id)}</button>`
+                `<button class="ref-chip" type="button" data-play-ref="${esc(r.audio_url)}" title="${esc(t("studio.previewRef"))}">${ICONS.playSm}<span>${esc(r.display_name || r.reference_id)}</span></button>`
             )
             .join("")}</div>`
         : "";
 
       const adminActions = auth.is_admin
         ? m.loaded
-          ? `<button class="btn btn-xs btn-outline" type="button" data-refs-voice="${esc(m.voice_id)}">${esc(t("models.refsBtn"))}</button>
+          ? `<button class="btn btn-xs btn-outline" type="button" data-refs-voice="${esc(m.voice_id)}">${ICONS.audioLines}<span>${esc(t("models.refsBtn"))}</span></button>
              <button class="btn btn-xs btn-danger" type="button" data-unload-voice="${esc(m.voice_id)}">${esc(t("common.unload"))}</button>`
           : `<button class="btn btn-xs btn-primary" type="button" data-load-voice="${esc(m.voice_id)}">${esc(t("common.load"))}</button>`
         : "";
@@ -126,15 +141,18 @@ function renderModelGrid() {
       return `
         <article class="model-card">
           <div class="model-card-head">
-            <div>
-              <div class="model-name">${esc(m.voice_id)}</div>
-              ${m.aliases && m.aliases.length ? `<div class="model-aliases">${esc(m.aliases.slice(0, 4).join(" / "))}</div>` : ""}
+            <div class="model-id-group">
+              <div class="model-avatar ${v4v5 ? "v4v5" : ""}">${esc(archShortCode(m.model_type))}</div>
+              <div style="min-width:0;">
+                <div class="model-name">${esc(m.voice_id)}</div>
+                ${m.aliases && m.aliases.length ? `<div class="model-aliases">${esc(m.aliases.slice(0, 4).join(" · "))}</div>` : ""}
+              </div>
             </div>
             ${statusBadge}
           </div>
 
           <div class="tag-row">
-            <span class="tag tag-mono ${archClass}">${esc(m.model_type || "v2")}</span>
+            <span class="tag tag-mono ${v4v5 ? "tag-accent" : ""}">${esc(m.model_type || "v2")}</span>
             <span class="tag tag-mono">${esc(srLabel)}</span>
             ${m.language ? `<span class="tag">${esc(m.language)}</span>` : ""}
             ${m.disk_size_mb ? `<span class="tag tag-mono">${esc(m.disk_size_mb)} MB</span>` : ""}
@@ -145,7 +163,7 @@ function renderModelGrid() {
 
           <div class="model-card-foot">
             <button class="btn btn-xs btn-outline" type="button" data-use-voice="${esc(m.voice_id)}" ${m.ready ? "" : "disabled"}>
-              ${esc(t("models.useVoice"))}
+              <span>${esc(t("models.useVoice"))}</span>${ICONS.arrowRight}
             </button>
             <div class="btn-row">${adminActions}</div>
           </div>
@@ -295,8 +313,8 @@ function openReferenceModal(model) {
             <td>${esc(r.language || "")}</td>
             <td>
               <div class="btn-row">
-                <button class="btn btn-xs btn-outline" type="button" data-ref-play="${esc(r.audio_url)}">▶</button>
-                <button class="btn btn-xs btn-danger" type="button" data-ref-del="${esc(r.reference_id)}">${esc(t("common.delete"))}</button>
+                <button class="btn btn-icon btn-outline" type="button" data-ref-play="${esc(r.audio_url)}" title="${esc(t("studio.play"))}">${ICONS.playSm}</button>
+                <button class="btn btn-icon btn-danger" type="button" data-ref-del="${esc(r.reference_id)}" title="${esc(t("common.delete"))}">${ICONS.trash}</button>
               </div>
             </td>
           </tr>`
@@ -427,7 +445,7 @@ function openConvertModal() {
               <button class="btn btn-sm btn-outline" type="button" id="cvInspectHf">${esc(t("models.inspectHf"))}</button>
             </div>
           </div>
-          <pre id="cvHfPreview" class="code-block" style="margin-bottom:10px;" hidden></pre>
+          <pre id="cvHfPreview" class="code-block" style="margin-bottom:12px;border-radius:8px;background:var(--code-bg);" hidden></pre>
           <div class="form-grid">
             <div class="field">
               <label>${esc(t("models.ckptFilter"))}</label>
@@ -481,8 +499,8 @@ function openConvertModal() {
           </div>
         </div>
 
-        <div class="check-row">
-          <label class="check-item"><input id="cvHotLoad" type="checkbox" checked> ${esc(t("models.hotLoad"))}</label>
+        <div class="switch-row" style="margin:12px 0;">
+          <label class="switch-label"><input id="cvHotLoad" class="switch-input" type="checkbox" checked><span>${esc(t("models.hotLoad"))}</span></label>
         </div>
         <div id="cvHotLoadRow" class="form-grid">
           <div class="field">

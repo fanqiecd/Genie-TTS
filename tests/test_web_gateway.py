@@ -252,6 +252,7 @@ class TestWebGatewayEndpointsAndUI:
 
         for asset in (
             "/webui/styles.css",
+            "/webui/icons.js",
             "/webui/app.js",
             "/webui/api.js",
             "/webui/i18n.js",

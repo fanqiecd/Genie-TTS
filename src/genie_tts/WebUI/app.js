@@ -1,6 +1,7 @@
 /* Genie-TTS Web Gateway SPA Coordinator */
 
 import { apiJson } from "/webui/api.js";
+import { ICONS } from "/webui/icons.js";
 import { applyStaticI18n, getLang, setLang, t } from "/webui/i18n.js";
 import { mountStudio, refreshStudio } from "/webui/views/studio.js";
 import { mountModels, refreshModels } from "/webui/views/models.js";
@@ -34,7 +35,7 @@ export function showToast(msg, kind = "") {
   el.className = `toast ${kind}`.trim();
   el.textContent = msg;
   root.appendChild(el);
-  setTimeout(() => el.remove(), 3200);
+  setTimeout(() => el.remove(), 3000);
 }
 
 export function openDynamicModal(title, bodyHtml, { wide = false } = {}) {
@@ -43,7 +44,7 @@ export function openDynamicModal(title, bodyHtml, { wide = false } = {}) {
   document.getElementById("dynamicModalTitle").textContent = title;
   const body = document.getElementById("dynamicModalBody");
   body.innerHTML = bodyHtml;
-  dlg.style.maxWidth = wide ? "640px" : "540px";
+  dlg.style.maxWidth = wide ? "640px" : "520px";
   modal.hidden = false;
   return body;
 }
@@ -65,6 +66,15 @@ export function openAdminLoginModal(targetTab = null) {
   setTimeout(() => input.focus(), 30);
 }
 
+function hydrateStaticIcons() {
+  const mark = document.getElementById("brandMark");
+  if (mark) mark.innerHTML = ICONS.logo;
+  for (const el of document.querySelectorAll("[data-icon]")) {
+    const key = el.getAttribute("data-icon");
+    if (key && ICONS[key]) el.innerHTML = ICONS[key];
+  }
+}
+
 export async function refreshAuthAndModels() {
   try {
     const [auth, modelsRes] = await Promise.all([
@@ -75,7 +85,7 @@ export async function refreshAuthAndModels() {
     state.models = modelsRes.models || [];
     updateChrome();
     return true;
-  } catch (err) {
+  } catch {
     const dot = document.getElementById("liveStatusDot");
     const label = document.getElementById("liveStatusLabel");
     if (dot) dot.className = "status-dot err";
@@ -92,31 +102,26 @@ function updateChrome() {
   const loadedCnt = state.models.filter((m) => m.loaded).length;
   if (label) label.textContent = `${t("status.online")} · ${loadedCnt}`;
 
-  // Lock icons on admin tabs
   for (const tabBtn of document.querySelectorAll('.nav-tab[data-admin-only="1"]')) {
-    const lock = tabBtn.querySelector(".lock-icon");
+    const lock = tabBtn.querySelector(".lock-badge");
     if (lock) lock.hidden = !auth.admin_protected || auth.is_admin;
   }
 
-  // Topbar admin button
   const authBtn = document.getElementById("adminAuthBtn");
   if (authBtn) {
     if (!auth.admin_protected) {
-      authBtn.hidden = false;
-      authBtn.textContent = t("auth.localMode");
-      authBtn.disabled = true;
+      authBtn.hidden = true;
     } else if (auth.is_admin) {
       authBtn.hidden = false;
       authBtn.disabled = false;
-      authBtn.textContent = t("auth.lock");
+      authBtn.innerHTML = `${ICONS.unlock}<span>${t("auth.lock")}</span>`;
     } else {
       authBtn.hidden = false;
       authBtn.disabled = false;
-      authBtn.textContent = t("auth.unlock");
+      authBtn.innerHTML = `${ICONS.lock}<span>${t("auth.unlock")}</span>`;
     }
   }
 
-  // Gentle unprotected local hint banner
   const banner = document.getElementById("unprotectedBanner");
   if (banner) {
     const dismissed = sessionStorage.getItem("genie_dismiss_unprotected") === "1";
@@ -157,21 +162,24 @@ export async function switchTab(tabName, opts = {}) {
   }
 }
 
+function renderThemeIcon(theme) {
+  const btn = document.getElementById("themeToggleBtn");
+  if (btn) btn.innerHTML = theme === "dark" ? ICONS.sun : ICONS.moon;
+}
+
 function initTheme() {
   const saved = localStorage.getItem("genie_theme");
   const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
   const theme = saved || (prefersDark ? "dark" : "light");
   document.documentElement.dataset.theme = theme;
-  const btn = document.getElementById("themeToggleBtn");
-  if (btn) btn.textContent = theme === "dark" ? "☀" : "☾";
+  renderThemeIcon(theme);
 }
 
 function toggleTheme() {
   const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
   document.documentElement.dataset.theme = next;
   localStorage.setItem("genie_theme", next);
-  const btn = document.getElementById("themeToggleBtn");
-  if (btn) btn.textContent = next === "dark" ? "☀" : "☾";
+  renderThemeIcon(next);
 }
 
 function rerenderAllViews() {
@@ -187,19 +195,18 @@ function rerenderAllViews() {
 }
 
 async function boot() {
+  hydrateStaticIcons();
   initTheme();
   setLang(getLang());
   applyStaticI18n(document);
   const langBtn = document.getElementById("langToggleBtn");
   if (langBtn) langBtn.textContent = getLang() === "zh" ? "EN" : "中";
 
-  // Mount initial view skeletons
   mountStudio(document.getElementById("view-studio"));
   mountModels(document.getElementById("view-models"));
   mountKeys(document.getElementById("view-keys"));
   mountOps(document.getElementById("view-ops"));
 
-  // Topbar bindings
   document.getElementById("mainNav").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-tab]");
     if (btn) switchTab(btn.dataset.tab);
@@ -233,7 +240,6 @@ async function boot() {
     }
   });
 
-  // Modal close handlers
   document.addEventListener("click", (e) => {
     const closeBtn = e.target.closest("[data-close-modal]");
     if (closeBtn) {
@@ -251,7 +257,6 @@ async function boot() {
     }
   });
 
-  // Admin login submit
   document.getElementById("adminLoginForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const input = document.getElementById("adminPasswordInput");

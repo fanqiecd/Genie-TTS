@@ -2,6 +2,7 @@
 
 import { apiJson, esc, formatDurationMs, formatNumber, formatTime } from "/webui/api.js";
 import { refreshAuthAndModels, showToast } from "/webui/app.js";
+import { ICONS } from "/webui/icons.js";
 import { t } from "/webui/i18n.js";
 
 let rootEl = null;
@@ -11,24 +12,30 @@ export function mountOps(container) {
   container.innerHTML = `
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">${esc(t("ops.title"))}</h2>
+        <div class="card-title-row">
+          <span class="card-title-icon">${ICONS.activity}</span>
+          <h2 class="card-title">${esc(t("ops.title"))}</h2>
+        </div>
         <div class="btn-row">
-          <label class="check-item"><input id="opsEvictChars" type="checkbox"> ${esc(t("ops.trimEvictChars"))}</label>
-          <button class="btn btn-sm btn-outline" type="button" id="opsTrimBtn">${esc(t("ops.trimBtn"))}</button>
-          <button class="btn btn-sm btn-outline" type="button" id="opsRefreshBtn">${esc(t("common.refresh"))}</button>
+          <label class="switch-label"><input id="opsEvictChars" class="switch-input" type="checkbox"><span>${esc(t("ops.trimEvictChars"))}</span></label>
+          <button class="btn btn-sm btn-outline" type="button" id="opsTrimBtn">${ICONS.zap}<span>${esc(t("ops.trimBtn"))}</span></button>
+          <button class="btn btn-sm btn-outline" type="button" id="opsRefreshBtn">${ICONS.refresh}<span>${esc(t("common.refresh"))}</span></button>
         </div>
       </div>
 
       <div id="opsMetrics" class="metric-grid"></div>
     </div>
 
-    <div class="card">
-      <div class="card-header">
-        <h3 class="card-title">${esc(t("ops.settingsTitle"))}</h3>
+    <div class="card card-compact">
+      <div class="card-header" style="margin-bottom:12px;">
+        <div class="card-title-row">
+          <span class="card-title-icon">${ICONS.sliders}</span>
+          <h3 class="card-title">${esc(t("ops.settingsTitle"))}</h3>
+        </div>
       </div>
       <form id="opsSettingsForm">
-        <div class="check-row" style="margin-top:0;">
-          <label class="check-item"><input id="setAllowGuest" type="checkbox"> ${esc(t("ops.allowGuest"))}</label>
+        <div class="switch-row" style="margin-bottom:14px;">
+          <label class="switch-label"><input id="setAllowGuest" class="switch-input" type="checkbox"><span>${esc(t("ops.allowGuest"))}</span></label>
         </div>
         <div class="form-grid-3">
           <div class="field">
@@ -44,7 +51,7 @@ export function mountOps(container) {
             <input id="setLogMax" type="number" min="50" max="50000" value="1000">
           </div>
         </div>
-        <div class="btn-row" style="margin-top:10px;">
+        <div class="btn-row" style="margin-top:12px;">
           <button class="btn btn-primary btn-sm" type="submit" id="opsSaveSetBtn">${esc(t("ops.saveSettings"))}</button>
         </div>
       </form>
@@ -52,8 +59,11 @@ export function mountOps(container) {
 
     <div class="card">
       <div class="card-header">
-        <h3 class="card-title">${esc(t("ops.logsTitle"))}</h3>
-        <button class="btn btn-xs btn-danger" type="button" id="opsClearLogsBtn">${esc(t("ops.clearLogs"))}</button>
+        <div class="card-title-row">
+          <span class="card-title-icon">${ICONS.history}</span>
+          <h3 class="card-title">${esc(t("ops.logsTitle"))}</h3>
+        </div>
+        <button class="btn btn-xs btn-danger" type="button" id="opsClearLogsBtn">${ICONS.trash}<span>${esc(t("ops.clearLogs"))}</span></button>
       </div>
 
       <div class="toolbar">
@@ -69,7 +79,10 @@ export function mountOps(container) {
             <option value="2xx">${esc(t("ops.statusOk"))}</option>
             <option value="error">${esc(t("ops.statusErr"))}</option>
           </select>
-          <input id="logVoiceFilter" type="search" placeholder="${esc(t("ops.voiceFilter"))}">
+          <div class="search-box">
+            <span class="search-box-icon">${ICONS.search}</span>
+            <input id="logVoiceFilter" class="search-input" type="search" placeholder="${esc(t("ops.voiceFilter"))}">
+          </div>
         </div>
         <span id="logTotalTag" class="tag tag-mono">0</span>
       </div>
@@ -126,27 +139,27 @@ function renderOverview(ov) {
 
   rootEl.querySelector("#opsMetrics").innerHTML = `
     <div class="metric-box">
-      <div class="metric-label">${esc(t("ops.memLabel"))}</div>
+      <div class="metric-head"><span>${esc(t("ops.memLabel"))}</span>${ICONS.zap}</div>
       <div class="metric-value">${esc(rss)}</div>
       <div class="metric-sub">${esc(peak)} · ${esc(mem.profile || "balanced")}</div>
     </div>
     <div class="metric-box">
-      <div class="metric-label">${esc(t("ops.cpuLabel"))}</div>
+      <div class="metric-head"><span>${esc(t("ops.cpuLabel"))}</span>${ICONS.cpu}</div>
       <div class="metric-value">${esc(cpu.physical_cores || "?")}C</div>
       <div class="metric-sub">T2S:${esc(cpu.t2s_precision || "-")} · CFM:${esc(cpu.cfm_precision || "-")}</div>
     </div>
     <div class="metric-box">
-      <div class="metric-label">${esc(t("ops.rtfLabel"))}</div>
+      <div class="metric-head"><span>${esc(t("ops.rtfLabel"))}</span>${ICONS.activity}</div>
       <div class="metric-value">${esc(met.average_rtf ?? 0)}</div>
       <div class="metric-sub">${esc(formatDurationMs(met.total_audio_duration_ms || 0))} audio</div>
     </div>
     <div class="metric-box">
-      <div class="metric-label">${esc(t("ops.todayLabel"))}</div>
+      <div class="metric-head"><span>${esc(t("ops.todayLabel"))}</span>${ICONS.waveform}</div>
       <div class="metric-value">${formatNumber(use.today_requests)}</div>
       <div class="metric-sub">${formatNumber(use.today_chars)} chars · ${formatNumber(use.today_errors)} err</div>
     </div>
     <div class="metric-box">
-      <div class="metric-label">${esc(t("ops.keysLabel"))}</div>
+      <div class="metric-head"><span>${esc(t("ops.keysLabel"))}</span>${ICONS.key}</div>
       <div class="metric-value">${formatNumber(use.active_keys)} / ${formatNumber(mem.resident_voices_count || 0)}</div>
       <div class="metric-sub">Loaded voices: ${formatNumber(sys.loaded_voices_count || 0)}</div>
     </div>
@@ -231,7 +244,7 @@ async function loadLogs() {
         const fmtStr = r.response_format ? `${r.response_format}${r.sample_rate ? `/${Math.round(r.sample_rate / 1000)}k` : ""}` : "-";
         return `
           <tr>
-            <td class="mono">${esc(formatTime(r.created_at))}</td>
+            <td class="mono" style="color:var(--text-muted);">${esc(formatTime(r.created_at))}</td>
             <td><span class="tag">${esc(r.source)}</span> <span class="mono">${esc(actor)}</span></td>
             <td class="mono">${esc(r.endpoint)}</td>
             <td class="mono">${esc(r.voice_id || "-")} · ${esc(fmtStr)}</td>

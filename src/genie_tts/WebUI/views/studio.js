@@ -1,7 +1,8 @@
-/* Online Speech Synthesis Studio View (Lean & Focused) */
+/* Online Speech Synthesis Studio View — Clean Composer & Audio Deck */
 
-import { apiJson, copyText, esc, formatDurationMs, isV4V5Model } from "/webui/api.js";
+import { copyText, esc, formatDurationMs, isV4V5Model } from "/webui/api.js";
 import { getState, showToast, switchTab } from "/webui/app.js";
+import { ICONS } from "/webui/icons.js";
 import { t } from "/webui/i18n.js";
 
 let rootEl = null;
@@ -28,10 +29,15 @@ export function mountStudio(container) {
         <div class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">${esc(t("studio.title"))}</h2>
+              <div class="card-title-row">
+                <span class="card-title-icon">${ICONS.audioLines}</span>
+                <h2 class="card-title">${esc(t("studio.title"))}</h2>
+              </div>
               <p class="card-subtitle">${esc(t("studio.subtitle"))}</p>
             </div>
-            <button class="btn btn-sm btn-outline" type="button" id="stGoModels">${esc(t("studio.goModels"))}</button>
+            <button class="btn btn-sm btn-outline" type="button" id="stGoModels">
+              <span>${esc(t("studio.goModels"))}</span>${ICONS.arrowRight}
+            </button>
           </div>
 
           <div id="stGuestNotice" class="inline-ok" hidden></div>
@@ -39,32 +45,37 @@ export function mountStudio(container) {
 
           <div class="form-grid">
             <div class="field">
-              <label for="stVoice">${esc(t("studio.voice"))} <span id="stVoiceMeta" class="mono"></span></label>
+              <label for="stVoice">
+                <span>${esc(t("studio.voice"))}</span>
+                <span id="stVoiceMeta" class="tag tag-mono" hidden></span>
+              </label>
               <select id="stVoice"></select>
             </div>
             <div class="field">
               <label for="stPreset">
                 <span>${esc(t("studio.preset"))}</span>
-                <button class="btn-link" type="button" id="stPreviewRefBtn" hidden>▶ ${esc(t("studio.previewRef"))}</button>
+                <button class="btn-link" type="button" id="stPreviewRefBtn" hidden>${ICONS.playSm}<span>${esc(t("studio.previewRef"))}</span></button>
               </label>
               <select id="stPreset"><option value="">${esc(t("studio.defaultPreset"))}</option></select>
             </div>
           </div>
 
           <div class="field">
-            <label for="stText">
-              <span>${esc(t("studio.text"))}</span>
-              <span id="stCharCount" class="mono">0</span>
-            </label>
-            <div class="sample-row">
-              <button class="btn btn-xs btn-outline" type="button" data-sample="zh">中文示例</button>
-              <button class="btn btn-xs btn-outline" type="button" data-sample="jp">日本語</button>
-              <button class="btn btn-xs btn-outline" type="button" data-sample="en">English</button>
+            <label for="stText">${esc(t("studio.text"))}</label>
+            <div class="composer-frame">
+              <textarea id="stText" placeholder="${esc(t("studio.textPlaceholder"))}">${esc(SAMPLES.zh)}</textarea>
+              <div class="composer-bar">
+                <div class="composer-chips">
+                  <button class="chip-btn" type="button" data-sample="zh">中文示例</button>
+                  <button class="chip-btn" type="button" data-sample="jp">日本語</button>
+                  <button class="chip-btn" type="button" data-sample="en">English</button>
+                </div>
+                <span id="stCharCount" class="char-counter">0</span>
+              </div>
             </div>
-            <textarea id="stText" placeholder="${esc(t("studio.textPlaceholder"))}">${esc(SAMPLES.zh)}</textarea>
           </div>
 
-          <div class="form-grid-4">
+          <div class="form-grid-3">
             <div class="field">
               <label for="stFormat">${esc(t("studio.format"))}</label>
               <select id="stFormat">
@@ -73,22 +84,18 @@ export function mountStudio(container) {
                 <option value="opus">Opus</option>
                 <option value="ogg">OGG</option>
                 <option value="flac">FLAC</option>
-                <option value="pcm">PCM</option>
+                <option value="pcm">PCM (16-bit)</option>
               </select>
             </div>
             <div class="field">
               <label for="stSr">${esc(t("studio.sampleRate"))}</label>
               <select id="stSr">
                 <option value="">${esc(t("studio.srAuto"))}</option>
-                <option value="48000">48000 Hz</option>
-                <option value="32000">32000 Hz</option>
-                <option value="24000">24000 Hz</option>
-                <option value="16000">16000 Hz</option>
+                <option value="48000">48 kHz</option>
+                <option value="32000">32 kHz</option>
+                <option value="24000">24 kHz</option>
+                <option value="16000">16 kHz</option>
               </select>
-            </div>
-            <div class="field">
-              <label for="stSpeed"><span>${esc(t("studio.speed"))}</span><span id="stSpeedVal" class="mono">1.00x</span></label>
-              <input id="stSpeed" type="range" min="0.5" max="2.0" step="0.05" value="1.0">
             </div>
             <div class="field">
               <label for="stPause">${esc(t("studio.pause"))}</label>
@@ -96,10 +103,25 @@ export function mountStudio(container) {
             </div>
           </div>
 
-          <div id="stCfmBox" class="sub-panel" hidden>
-            <div class="sub-panel-title">
-              <span>${esc(t("studio.cfmTitle"))}</span>
-              <span id="stCfmHint" class="tag tag-mono"></span>
+          <div class="controls-strip">
+            <div class="slider-group">
+              <div class="slider-head">
+                <span>${esc(t("studio.speed"))}</span>
+                <span id="stSpeedVal" class="mono">1.00x</span>
+              </div>
+              <input id="stSpeed" class="range-slider" type="range" min="0.5" max="2.0" step="0.05" value="1.0">
+            </div>
+            <div class="switch-row">
+              <label class="switch-label"><input id="stSplit" class="switch-input" type="checkbox" checked><span>${esc(t("studio.split"))}</span></label>
+              <label class="switch-label"><input id="stStream" class="switch-input" type="checkbox"><span>${esc(t("studio.stream"))}</span></label>
+              <label class="switch-label"><input id="stNorm" class="switch-input" type="checkbox"><span>${esc(t("studio.normalize"))}</span></label>
+            </div>
+          </div>
+
+          <div id="stCfmBox" class="cfm-panel" hidden>
+            <div class="cfm-panel-head">
+              <span class="card-title-row">${ICONS.sliders}<span>${esc(t("studio.cfmTitle"))}</span></span>
+              <span id="stCfmHint" class="tag tag-mono tag-accent"></span>
             </div>
             <div class="form-grid">
               <div class="field">
@@ -113,55 +135,65 @@ export function mountStudio(container) {
             </div>
           </div>
 
-          <div class="check-row">
-            <label class="check-item"><input id="stSplit" type="checkbox" checked> ${esc(t("studio.split"))}</label>
-            <label class="check-item"><input id="stStream" type="checkbox"> ${esc(t("studio.stream"))}</label>
-            <label class="check-item"><input id="stNorm" type="checkbox"> ${esc(t("studio.normalize"))}</label>
-          </div>
-
           <details class="collapse" ${savedKey ? "open" : ""}>
-            <summary>${esc(t("studio.customKeySummary"))}</summary>
+            <summary>${ICONS.key}<span>${esc(t("studio.customKeySummary"))}</span></summary>
             <div class="field" style="margin:0;">
               <input id="stCustomKey" type="password" value="${esc(savedKey)}" placeholder="${esc(t("studio.customKeyPlaceholder"))}">
             </div>
           </details>
 
-          <div class="btn-row" style="margin-top:14px;">
-            <button class="btn btn-primary" type="button" id="stSynthBtn">${esc(t("studio.synthesize"))}</button>
-            <button class="btn btn-outline" type="button" id="stStopBtn" disabled>${esc(t("studio.stop"))}</button>
-            <button class="btn btn-outline" type="button" id="stDownloadBtn" disabled>${esc(t("studio.download"))}</button>
+          <div class="btn-row" style="margin-top:16px;">
+            <button class="btn btn-primary" type="button" id="stSynthBtn">${ICONS.play}<span>${esc(t("studio.synthesize"))}</span></button>
+            <button class="btn btn-outline" type="button" id="stStopBtn" disabled>${ICONS.stop}<span>${esc(t("studio.stop"))}</span></button>
+            <button class="btn btn-outline" type="button" id="stDownloadBtn" disabled>${ICONS.download}<span>${esc(t("studio.download"))}</span></button>
           </div>
 
           <div id="stError" class="inline-error" hidden></div>
 
-          <div class="player-box">
-            <audio id="stAudio" controls></audio>
-            <div id="stMetaStrip" class="meta-strip"></div>
+          <div class="player-deck">
+            <div class="player-deck-body">
+              <audio id="stAudio" controls></audio>
+            </div>
+            <div class="player-deck-foot">
+              <div id="stMetaStrip" class="meta-strip">
+                <span class="muted-text" style="margin:0;font-size:12px;">Ready</span>
+              </div>
+            </div>
           </div>
         </div>
       </div>
 
       <div>
-        <div class="card">
-          <div class="card-header">
-            <h3 class="card-title">${esc(t("studio.history"))}</h3>
+        <div class="card card-compact">
+          <div class="card-header" style="margin-bottom:12px;">
+            <div class="card-title-row">
+              <span class="card-title-icon">${ICONS.history}</span>
+              <h3 class="card-title">${esc(t("studio.history"))}</h3>
+            </div>
             <button class="btn btn-xs btn-ghost" type="button" id="stClearHistory">${esc(t("studio.clearHistory"))}</button>
           </div>
           <div id="stHistoryList" class="history-list"></div>
         </div>
 
-        <div class="card">
-          <div class="card-header">
-            <h3 class="card-title">${esc(t("studio.codeTitle"))}</h3>
-            <button class="btn btn-xs btn-outline" type="button" id="stCopyCode">${esc(t("common.copy"))}</button>
+        <div class="card card-compact">
+          <div class="card-header" style="margin-bottom:12px;">
+            <div class="card-title-row">
+              <span class="card-title-icon">${ICONS.code}</span>
+              <h3 class="card-title">${esc(t("studio.codeTitle"))}</h3>
+            </div>
           </div>
-          <div class="seg-tabs" id="stCodeTabs">
-            <button class="seg-tab active" data-code="openai">OpenAI Python</button>
-            <button class="seg-tab" data-code="curl">cURL</button>
-            <button class="seg-tab" data-code="js">JavaScript</button>
-            <button class="seg-tab" data-code="ws">WebSocket</button>
+          <div class="code-window">
+            <div class="code-window-bar">
+              <div class="code-tabs" id="stCodeTabs">
+                <button class="code-tab active" data-code="openai">Python</button>
+                <button class="code-tab" data-code="curl">cURL</button>
+                <button class="code-tab" data-code="js">JS</button>
+                <button class="code-tab" data-code="ws">WebSocket</button>
+              </div>
+              <button class="code-copy-btn" type="button" id="stCopyCode">${ICONS.copy}<span>${esc(t("common.copy"))}</span></button>
+            </div>
+            <pre id="stCodeBlock" class="code-block"></pre>
           </div>
-          <pre id="stCodeBlock" class="code-block"></pre>
         </div>
       </div>
     </div>
@@ -243,7 +275,7 @@ function bindStudioEvents() {
     const btn = e.target.closest("[data-code]");
     if (!btn) return;
     codeTab = btn.dataset.code;
-    for (const b of rootEl.querySelectorAll("#stCodeTabs .seg-tab")) {
+    for (const b of rootEl.querySelectorAll("#stCodeTabs .code-tab")) {
       b.classList.toggle("active", b.dataset.code === codeTab);
     }
     renderCodeSnippet();
@@ -251,7 +283,11 @@ function bindStudioEvents() {
 
   $("stCopyCode").addEventListener("click", async () => {
     await copyText($("stCodeBlock").textContent || "");
-    showToast(t("common.copied"), "ok");
+    const btn = $("stCopyCode");
+    btn.innerHTML = `${ICONS.check}<span>${esc(t("common.copied"))}</span>`;
+    setTimeout(() => {
+      btn.innerHTML = `${ICONS.copy}<span>${esc(t("common.copy"))}</span>`;
+    }, 1500);
   });
 }
 
@@ -274,7 +310,7 @@ export function refreshStudio(preferredVoiceId = null) {
       .map((m) => {
         const srK = Math.round((m.sample_rate || 32000) / 1000);
         const readyMark = m.ready ? "" : " (!ref)";
-        return `<option value="${esc(m.voice_id)}">${esc(m.voice_id)} · ${esc(m.model_type)} · ${srK}kHz${readyMark}</option>`;
+        return `<option value="${esc(m.voice_id)}">${esc(m.voice_id)} (${esc(m.model_type)} · ${srK}kHz)${readyMark}</option>`;
       })
       .join("");
     if (prev && readyModels.some((m) => m.voice_id === prev)) {
@@ -300,14 +336,18 @@ function syncPresetAndCfmUI() {
   const cfmBox = rootEl.querySelector("#stCfmBox");
 
   if (!m) {
-    metaEl.textContent = "";
+    metaEl.hidden = true;
     presetSel.innerHTML = `<option value="">${esc(t("studio.defaultPreset"))}</option>`;
     cfmBox.hidden = true;
     updatePreviewRefButton();
     return;
   }
 
+  const v4v5 = isV4V5Model(m.model_type);
+  metaEl.hidden = false;
+  metaEl.className = `tag tag-mono ${v4v5 ? "tag-accent" : ""}`.trim();
   metaEl.textContent = `${m.model_type} · ${Math.round((m.sample_rate || 32000) / 1000)}kHz`;
+
   const refs = m.references || [];
   const opts = [`<option value="">${esc(t("studio.defaultPreset"))}${m.default_reference ? ` (${esc(m.default_reference)})` : ""}</option>`];
   for (const r of refs) {
@@ -316,14 +356,14 @@ function syncPresetAndCfmUI() {
   presetSel.innerHTML = opts.join("");
   updatePreviewRefButton();
 
-  if (isV4V5Model(m.model_type)) {
+  if (v4v5) {
     cfmBox.hidden = false;
     const mt = String(m.model_type).toLowerCase();
     const defSteps = mt === "v5turbo" ? "4" : mt === "v4" ? "8" : "32";
     const defCfg = mt === "v5dev" ? "1.30" : "0.0";
     rootEl.querySelector("#stSteps").placeholder = `Default ${defSteps}`;
     rootEl.querySelector("#stCfg").placeholder = `Default ${defCfg}`;
-    rootEl.querySelector("#stCfmHint").textContent = `${m.model_type} · default steps=${defSteps}, cfg=${defCfg}`;
+    rootEl.querySelector("#stCfmHint").textContent = `${m.model_type} · steps=${defSteps} · cfg=${defCfg}`;
   } else {
     cfmBox.hidden = true;
   }
@@ -378,7 +418,7 @@ function updateCharCount() {
     cntEl.textContent = `${txt.length} / ${max}`;
     cntEl.style.color = txt.length > max ? "var(--err)" : "";
   } else {
-    cntEl.textContent = `${txt.length}`;
+    cntEl.textContent = `${txt.length} chars`;
     cntEl.style.color = "";
   }
 }
@@ -424,7 +464,7 @@ async function runSynthesize() {
   const btn = $("stSynthBtn");
   const stopBtn = $("stStopBtn");
   btn.disabled = true;
-  btn.textContent = t("studio.synthesizing");
+  btn.innerHTML = `<span>${esc(t("studio.synthesizing"))}</span>`;
   stopBtn.disabled = false;
   currentAbort = new AbortController();
 
@@ -472,14 +512,13 @@ async function runSynthesize() {
 
     const pills = [
       `${fmt.toUpperCase()}`,
-      sr ? `${sr} Hz` : null,
+      sr ? `${Math.round(Number(sr) / 1000)} kHz` : null,
       durMs ? formatDurationMs(durMs) : null,
       `${synthMs} ms`,
       rtf ? `RTF ${rtf}` : null,
     ].filter(Boolean);
     $("stMetaStrip").innerHTML = pills.map((p) => `<span class="tag tag-mono">${esc(p)}</span>`).join("");
 
-    // Push to local session history (max 15)
     historyItems.unshift({
       url,
       voice: payload.voice,
@@ -501,7 +540,7 @@ async function runSynthesize() {
     }
   } finally {
     btn.disabled = false;
-    btn.textContent = t("studio.synthesize");
+    btn.innerHTML = `${ICONS.play}<span>${esc(t("studio.synthesize"))}</span>`;
     stopBtn.disabled = true;
     currentAbort = null;
   }
@@ -527,15 +566,12 @@ function renderHistory() {
     .map(
       (it, idx) => `
       <div class="history-item">
-        <div class="history-top">
-          <span class="mono">${esc(it.voice)} · ${esc(it.fmt.toUpperCase())}${it.sr ? ` · ${esc(it.sr)}Hz` : ""}</span>
-          <span>${esc(it.time)}</span>
+        <button class="history-play" type="button" data-hist-play="${idx}" title="${esc(t("studio.play"))}">${ICONS.playSm}</button>
+        <div class="history-body">
+          <div class="history-text" title="${esc(it.text)}">${esc(it.text)}</div>
+          <div class="history-meta">${esc(it.voice)} · ${esc(it.fmt.toUpperCase())}${it.sr ? ` · ${Math.round(Number(it.sr) / 1000)}k` : ""} · ${esc(it.time)}</div>
         </div>
-        <div class="history-text" title="${esc(it.text)}">${esc(it.text)}</div>
-        <div class="btn-row">
-          <button class="btn btn-xs btn-outline" type="button" data-hist-play="${idx}">▶ ${esc(t("studio.play"))}</button>
-          <a class="btn btn-xs btn-ghost" href="${it.url}" download="genie_${idx + 1}.${esc(it.fmt)}">${esc(t("studio.download"))}</a>
-        </div>
+        <a class="btn btn-icon btn-ghost" href="${it.url}" download="genie_${idx + 1}.${esc(it.fmt)}" title="${esc(t("studio.download"))}">${ICONS.download}</a>
       </div>`
     )
     .join("");
