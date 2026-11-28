@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="Genie-TTS Web Gateway &amp; Genie-TTS API Playground — lightweight self-hosted GPT-SoVITS ONNX TTS portal.">
+  <title>Genie-TTS Gateway</title>
+  <link rel="stylesheet" href="/webui/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand-group">
+          <a href="#studio" class="brand" data-tab="studio">
+            <span class="brand-mark" aria-hidden="true">G</span>
+            <span class="brand-text">Genie-TTS</span>
+          </a>
+          <span class="status-pill" id="liveStatusPill" title="Service status">
+            <span class="status-dot" id="liveStatusDot"></span>
+            <span id="liveStatusLabel">...</span>
+          </span>
+        </div>
+
+        <nav class="main-nav" id="mainNav" aria-label="Main navigation">
+          <button class="nav-tab active" data-tab="studio">
+            <span data-i18n="nav.studio">在线合成</span>
+          </button>
+          <button class="nav-tab" data-tab="models">
+            <span data-i18n="nav.models">可用模型</span>
+          </button>
+          <button class="nav-tab" data-tab="keys" data-admin-only="1">
+            <span class="lock-icon" hidden aria-hidden="true">🔒</span>
+            <span data-i18n="nav.keys">密钥管理</span>
+          </button>
+          <button class="nav-tab" data-tab="ops" data-admin-only="1">
+            <span class="lock-icon" hidden aria-hidden="true">🔒</span>
+            <span data-i18n="nav.ops">状态与日志</span>
+          </button>
+        </nav>
+
+        <div class="topbar-actions">
+          <a class="icon-btn" href="/docs" target="_blank" rel="noopener" title="OpenAPI / Swagger">API</a>
+          <button class="icon-btn" id="langToggleBtn" type="button" title="Switch language">EN</button>
+          <button class="icon-btn" id="themeToggleBtn" type="button" title="Toggle theme">◐</button>
+          <button class="btn btn-sm btn-outline" id="adminAuthBtn" type="button" hidden></button>
+        </div>
+      </div>
+    </header>
+
+    <div class="notice-banner" id="unprotectedBanner" hidden>
+      <div class="notice-inner">
+        <span data-i18n="banner.unprotected">当前未配置 GENIE_ADMIN_PASSWORD，管理功能处于本地开放模式；公网部署建议设置该环境变量以保护密钥与模型操作。</span>
+        <button class="btn-link" id="dismissBannerBtn" type="button" data-i18n="common.dismiss">知道了</button>
+      </div>
+    </div>
+
+    <main class="main-container">
+      <section id="view-studio" class="view-pane"></section>
+      <section id="view-models" class="view-pane" hidden></section>
+      <section id="view-keys" class="view-pane" hidden></section>
+      <section id="view-ops" class="view-pane" hidden></section>
+    </main>
+  </div>
+
+  <!-- Admin unlock modal -->
+  <div class="modal-backdrop" id="adminModal" hidden>
+    <div class="modal-dialog modal-sm" role="dialog" aria-modal="true" aria-labelledby="adminModalTitle">
+      <div class="modal-header">
+        <h3 id="adminModalTitle" data-i18n="auth.unlockTitle">管理员口令解锁</h3>
+        <button class="modal-close" type="button" data-close-modal="adminModal" aria-label="Close">×</button>
+      </div>
+      <form id="adminLoginForm" class="modal-body">
+        <p class="muted-text" data-i18n="auth.unlockDesc">请输入服务器配置的 GENIE_ADMIN_PASSWORD 以管理密钥、模型加载与调用日志。</p>
+        <div class="field">
+          <label for="adminPasswordInput" data-i18n="auth.passwordLabel">管理口令</label>
+          <input id="adminPasswordInput" type="password" autocomplete="current-password" required placeholder="••••••••">
+        </div>
+        <div id="adminLoginError" class="inline-error" hidden></div>
+        <div class="modal-footer">
+          <button class="btn btn-ghost" type="button" data-close-modal="adminModal" data-i18n="common.cancel">取消</button>
+          <button class="btn btn-primary" type="submit" id="adminLoginSubmit" data-i18n="auth.unlockBtn">解锁</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Shared dynamic modal root for Reference / Model Convert dialogs -->
+  <div class="modal-backdrop" id="dynamicModal" hidden>
+    <div class="modal-dialog" id="dynamicModalDialog" role="dialog" aria-modal="true">
+      <div class="modal-header">
+        <h3 id="dynamicModalTitle"></h3>
+        <button class="modal-close" type="button" data-close-modal="dynamicModal" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body" id="dynamicModalBody"></div>
+    </div>
+  </div>
+
+  <div id="toastRoot" class="toast-root" aria-live="polite"></div>
+
+  <script type="module" src="/webui/app.js"></script>
+</body>
+</html>

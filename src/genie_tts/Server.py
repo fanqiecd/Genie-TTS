@@ -18,6 +18,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import Internal
@@ -39,6 +40,8 @@ from .API.AudioCodec import (
     normalize_output_format,
     resolve_sample_rate,
 )
+from .API.GatewayRouter import build_gateway_router, get_client_ip
+from .API.GatewayStore import gateway_store
 from .API.Playground import PLAYGROUND_HTML
 from .API.SynthesisEngine import SynthesisEngine
 from .API.TaskManager import TaskManager
@@ -93,13 +96,28 @@ def _get_configured_api_keys() -> List[str]:
     return keys
 
 
-def _is_valid_api_key(candidate: Optional[str]) -> bool:
-    configured = _get_configured_api_keys()
-    if not configured:
-        return True
+def _is_api_auth_enabled() -> bool:
+    return bool(_get_configured_api_keys()) or gateway_store.has_any_keys()
+
+
+def _authenticate_api_key(candidate: Optional[str]) -> Optional[Dict[str, Any]]:
     if not candidate:
-        return False
-    return any(hmac.compare_digest(candidate, valid) for valid in configured)
+        return None
+    for idx, valid in enumerate(_get_configured_api_keys()):
+        if hmac.compare_digest(candidate, valid):
+            return {
+                "id": f"env_{idx + 1}",
+                "name": f"GENIE_API_KEY #{idx + 1}",
+                "rpm_limit": 0,
+                "source": "env",
+            }
+    return gateway_store.verify_db_key(candidate)
+
+
+def _is_valid_api_key(candidate: Optional[str]) -> bool:
+    if not _is_api_auth_enabled():
+        return True
+    return _authenticate_api_key(candidate) is not None
 
 
 def _extract_request_api_key(request: Request) -> Optional[str]:
@@ -129,15 +147,36 @@ def _extract_ws_api_key(websocket: WebSocket) -> Optional[str]:
 
 
 def verify_api_key(request: Request) -> None:
-    """FastAPI dependency enforcing optional GENIE_API_KEY / GENIE_API_KEYS authentication."""
-    if not _get_configured_api_keys():
+    """FastAPI dependency enforcing GENIE_API_KEY / GENIE_API_KEYS or SQLite gateway API keys."""
+    if not _is_api_auth_enabled():
+        request.state.api_key_info = None
         return
     token = _extract_request_api_key(request)
-    if not _is_valid_api_key(token):
+    key_info = _authenticate_api_key(token)
+    if key_info is None:
         raise HTTPException(
             status_code=401,
             detail="Invalid or missing API key. Provide 'Authorization: Bearer <key>' or 'X-API-Key: <key>'.",
         )
+    rpm = int(key_info.get("rpm_limit") or 0)
+    if rpm > 0:
+        allowed, retry_after = gateway_store.check_rate_limit(f"key:{key_info['id']}", rpm)
+        if not allowed:
+            gateway_store.record_request(
+                source="api",
+                endpoint=request.url.path,
+                status_code=429,
+                key_id=key_info["id"],
+                key_name=key_info["name"],
+                client_ip=get_client_ip(request),
+                error_message="API key rate limit exceeded",
+            )
+            raise HTTPException(
+                status_code=429,
+                detail=f"Rate limit exceeded ({rpm} req/min). Retry in {retry_after}s.",
+                headers={"Retry-After": str(retry_after)},
+            )
+    request.state.api_key_info = key_info
 
 
 def _get_max_text_length(is_async_task: bool = False) -> int:
@@ -235,11 +274,12 @@ async def _lifespan(_app: FastAPI):
 
 
 OPENAPI_TAGS = [
+    {"name": "Web Gateway", "description": "Built-in self-hosted TTS Web Gateway APIs (auth, model catalog, API keys, logs)."},
     {"name": "OpenAI Compatible", "description": "Drop-in OpenAI TTS endpoints (`/v1/audio/speech`, `/v1/models`)."},
-    {"name": "Speech Synthesis", "description": "Vendor-grade sync, streaming, GET, batch, and WebSocket TTS APIs."},
+    {"name": "Speech Synthesis", "description": "Sync, streaming, GET, batch, and WebSocket TTS APIs."},
     {"name": "Voices & References", "description": "Voice lifecycle management and zero-shot / multi-emotion reference audio presets."},
     {"name": "Async Tasks", "description": "Asynchronous long-text synthesis job queue and audio download."},
-    {"name": "Model Conversion", "description": "Zero-PyTorch GPT-SoVITS (v2/v2Pro/v2ProPlus) to Genie ONNX conversion & HuggingFace import."},
+    {"name": "Model Conversion", "description": "Zero-PyTorch GPT-SoVITS (v2/v2Pro/v2ProPlus/v4/v5dev/v5turbo) to Genie ONNX conversion & HuggingFace import."},
     {"name": "Health & System", "description": "Health probes, CPU optimization diagnostics, and runtime RTF metrics."},
     {"name": "Legacy API", "description": "Original Genie-TTS endpoints preserved for 100% backward compatibility."},
 ]
@@ -293,8 +333,12 @@ async def _request_context_middleware(request: Request, call_next):
 def _error_type_for_status(status_code: int) -> str:
     if status_code == 401:
         return "authentication_error"
+    if status_code == 403:
+        return "permission_error"
     if status_code == 404:
         return "not_found_error"
+    if status_code == 429:
+        return "rate_limit_error"
     if status_code in (400, 422):
         return "invalid_request_error"
     if status_code == 413:
@@ -306,6 +350,8 @@ def _error_type_for_status(status_code: int) -> str:
 async def _http_exception_handler(request: Request, exc: HTTPException):
     req_id = getattr(request.state, "request_id", f"req_{uuid.uuid4().hex[:16]}")
     message = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+    resp_headers = dict(exc.headers or {})
+    resp_headers.setdefault("X-Request-Id", req_id)
     return JSONResponse(
         status_code=exc.status_code,
         content={
@@ -317,7 +363,7 @@ async def _http_exception_handler(request: Request, exc: HTTPException):
                 "request_id": req_id,
             },
         },
-        headers={"X-Request-Id": req_id},
+        headers=resp_headers,
     )
 
 
@@ -631,30 +677,69 @@ async def _execute_vendor_tts(
     sample_steps: Optional[int] = None,
     cfg_rate: Optional[float] = None,
 ) -> Response:
+    req_t0 = time.perf_counter()
+    key_info = getattr(request.state, "api_key_info", None)
+    log_source = getattr(request.state, "gateway_source", None) or "api"
+    client_ip = get_client_ip(request)
+    endpoint_path = request.url.path
+
+    def _log_tts_call(
+        *,
+        status_code: int,
+        voice_id: Optional[str] = None,
+        fmt_val: Optional[str] = None,
+        sr_val: Optional[int] = None,
+        chars: int = 0,
+        audio_ms: int = 0,
+        err: Optional[str] = None,
+    ) -> None:
+        latency_ms = max(1, int(round((time.perf_counter() - req_t0) * 1000.0)))
+        gateway_store.record_request(
+            source=log_source,
+            endpoint=endpoint_path,
+            status_code=status_code,
+            key_id=key_info["id"] if isinstance(key_info, dict) else None,
+            key_name=key_info["name"] if isinstance(key_info, dict) else None,
+            client_ip=client_ip,
+            voice_id=voice_id,
+            response_format=fmt_val,
+            sample_rate=sr_val,
+            char_count=chars,
+            audio_ms=audio_ms,
+            latency_ms=latency_ms,
+            error_message=err,
+        )
+
     cleaned_text = _validate_text_input(text, is_async_task=False)
     try:
         fmt = normalize_output_format(response_format)
         if sample_rate is not None:
             resolve_sample_rate(fmt, sample_rate)
     except ValueError as exc:
+        _log_tts_call(status_code=400, voice_id=voice, chars=len(cleaned_text), err=str(exc))
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    voice_key, ref_config, effective_ref_id = _resolve_voice_and_reference(
-        voice=voice,
-        reference_id=reference_id,
-        reference_audio_path=reference_audio_path,
-        reference_audio_base64=reference_audio_base64,
-        reference_audio_format=reference_audio_format,
-        reference_audio_text=reference_audio_text,
-        reference_audio_language=reference_audio_language,
-        auto_load=auto_load,
-        require_model_loaded=True,
-    )
+    try:
+        voice_key, ref_config, effective_ref_id = _resolve_voice_and_reference(
+            voice=voice,
+            reference_id=reference_id,
+            reference_audio_path=reference_audio_path,
+            reference_audio_base64=reference_audio_base64,
+            reference_audio_format=reference_audio_format,
+            reference_audio_text=reference_audio_text,
+            reference_audio_language=reference_audio_language,
+            auto_load=auto_load,
+            require_model_loaded=True,
+        )
+    except HTTPException as exc:
+        _log_tts_call(status_code=exc.status_code, voice_id=voice, fmt_val=fmt, chars=len(cleaned_text), err=str(exc.detail))
+        raise
 
     try:
         native_sr = model_manager.get_character_sample_rate(voice_key)
         target_sr = resolve_sample_rate(fmt, sample_rate, native_sample_rate=native_sr)
     except ValueError as exc:
+        _log_tts_call(status_code=400, voice_id=voice_key, fmt_val=fmt, chars=len(cleaned_text), err=str(exc))
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if stream and return_type == "binary":
@@ -672,6 +757,15 @@ async def _execute_vendor_tts(
             save_path=save_path,
             sample_steps=sample_steps,
             cfg_rate=cfg_rate,
+            on_complete=lambda ok, dur_ms, err_msg: _log_tts_call(
+                status_code=200 if ok else 500,
+                voice_id=voice_key,
+                fmt_val=fmt,
+                sr_val=target_sr,
+                chars=len(cleaned_text),
+                audio_ms=dur_ms,
+                err=err_msg,
+            ),
         )
 
     try:
@@ -690,17 +784,30 @@ async def _execute_vendor_tts(
             cfg_rate=cfg_rate,
         )
     except KeyError as exc:
+        _log_tts_call(status_code=404, voice_id=voice_key, fmt_val=fmt, sr_val=target_sr, chars=len(cleaned_text), err=str(exc))
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
+        _log_tts_call(status_code=400, voice_id=voice_key, fmt_val=fmt, sr_val=target_sr, chars=len(cleaned_text), err=str(exc))
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
+        _log_tts_call(status_code=422, voice_id=voice_key, fmt_val=fmt, sr_val=target_sr, chars=len(cleaned_text), err=str(exc))
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         logger.error("Synthesis failed: %s", exc, exc_info=True)
+        _log_tts_call(status_code=500, voice_id=voice_key, fmt_val=fmt, sr_val=target_sr, chars=len(cleaned_text), err=str(exc))
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     if save_path:
         _save_bytes_if_requested(save_path, result.audio_bytes)
+
+    _log_tts_call(
+        status_code=200,
+        voice_id=voice_key,
+        fmt_val=result.response_format,
+        sr_val=result.sample_rate,
+        chars=len(cleaned_text),
+        audio_ms=result.duration_ms,
+    )
 
     headers = _build_audio_headers(
         fmt=result.response_format,
@@ -755,6 +862,7 @@ async def _stream_vendor_tts(
     save_path: Optional[str],
     sample_steps: Optional[int] = None,
     cfg_rate: Optional[float] = None,
+    on_complete: Optional[Callable[[bool, int, Optional[str]], None]] = None,
 ) -> StreamingResponse:
     loop = asyncio.get_running_loop()
     chunk_queue: "asyncio.Queue[Optional[bytes]]" = asyncio.Queue()
@@ -824,8 +932,12 @@ async def _stream_vendor_tts(
             dur_ms = audio_duration_ms(total_samples, target_sr)
             synthesis_engine.metrics.record_success(duration_ms=dur_ms, synthesis_time_ms=elapsed_ms)
             succeeded = True
+            if on_complete is not None:
+                on_complete(True, dur_ms, None)
         except Exception as exc:
             logger.error("Error in streaming TTS worker: %s", exc, exc_info=True)
+            if on_complete is not None:
+                on_complete(False, 0, str(exc))
         finally:
             if not succeeded:
                 synthesis_engine.metrics.record_failure()
@@ -902,10 +1014,29 @@ async def _parse_multipart_upload(request: Request) -> Tuple[Dict[str, str], Opt
 # Built-in Web Playground & Health / System Endpoints
 # ---------------------------------------------------------------------------
 
+_WEBUI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "WebUI")
+if os.path.isdir(_WEBUI_DIR):
+    app.mount("/webui", StaticFiles(directory=_WEBUI_DIR), name="webui")
+
+
+def _load_webui_index_html() -> str:
+    index_path = os.path.join(_WEBUI_DIR, "index.html")
+    if os.path.isfile(index_path):
+        try:
+            with open(index_path, "r", encoding="utf-8") as fh:
+                return fh.read()
+        except OSError:
+            pass
+    return PLAYGROUND_HTML
+
+
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
 @app.get("/playground", response_class=HTMLResponse, include_in_schema=False)
 def playground_endpoint():
-    return HTMLResponse(content=PLAYGROUND_HTML)
+    return HTMLResponse(
+        content=_load_webui_index_html(),
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 @app.get("/health", tags=["Health & System", "Legacy API"])
@@ -946,7 +1077,7 @@ def system_status_endpoint():
     return {
         "status": "ok",
         "version": API_VERSION,
-        "auth_enabled": bool(_get_configured_api_keys()),
+        "auth_enabled": _is_api_auth_enabled(),
         "loaded_voices": loaded_voices,
         "loaded_voices_count": len(loaded_voices),
         "predefined_voices": sorted(Internal.CHARA_LANG.keys()),
@@ -1305,7 +1436,7 @@ def _pop_complete_ws_sentences(buffer: str, min_effective_len: int = 5) -> Tuple
 @app.websocket("/v1/tts/ws")
 async def websocket_tts_endpoint(websocket: WebSocket):
     """Bidirectional WebSocket TTS streaming endpoint for real-time LLM voice agents."""
-    if _get_configured_api_keys() and not _is_valid_api_key(_extract_ws_api_key(websocket)):
+    if _is_api_auth_enabled() and not _is_valid_api_key(_extract_ws_api_key(websocket)):
         await websocket.close(code=4401, reason="Unauthorized")
         return
 
@@ -2164,6 +2295,23 @@ def clear_reference_audio_cache_endpoint():
         return {"status": "success", "message": "Reference audio cache cleared."}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+app.include_router(
+    build_gateway_router(
+        api_version=API_VERSION,
+        get_env_api_keys=_get_configured_api_keys,
+        is_api_auth_enabled=_is_api_auth_enabled,
+        extract_request_api_key=_extract_request_api_key,
+        authenticate_api_key=_authenticate_api_key,
+        execute_vendor_tts=_execute_vendor_tts,
+        get_system_status=system_status_endpoint,
+        trim_system_memory=trim_system_memory_endpoint,
+        upload_voice_reference=upload_voice_reference_endpoint,
+        list_hf_checkpoints=list_hf_checkpoints_endpoint,
+        convert_model=convert_model_endpoint,
+    )
+)
 
 
 def start_server(host: str = "127.0.0.1", port: int = 8000, workers: int = 1):

@@ -79,4 +79,6 @@ include-package-data = true
     "Data/v2/Keys/*",
     "Data/v2ProPlus/Models/*",
     "Data/v2ProPlus/Keys/*",
+    "WebUI/*",
+    "WebUI/views/*",
 ]

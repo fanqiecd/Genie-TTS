@@ -248,14 +248,14 @@ python -m genie_tts.Converter --inspect ./model.pth
 
 ---
 
-## 🌐 Launch Commercial-Grade FastAPI TTS Service
+## 🌐 Built-in TTS Web Gateway & FastAPI Service
 
-GENIE ships with a full-featured FastAPI TTS server offering **drop-in OpenAI TTS compatibility**, **multi-format audio encoding** (`mp3`, `wav`, `opus`, `ogg`, `flac`, `pcm`), **HTTP & bidirectional WebSocket streaming**, **reference audio uploads & multi-emotion presets**, **multi-speaker batch/dialogue synthesis**, **async long-text jobs**, a **built-in zero-CDN Web Playground** (`http://127.0.0.1:8000/`), and Swagger UI (`/docs`):
+GENIE ships with a **zero-build, zero-CDN built-in TTS Web Gateway** (`http://127.0.0.1:8000/`) alongside its FastAPI TTS server — offering **online speech synthesis**, **auto-discovered model catalog & in-browser model conversion**, **SQLite-persisted API key management** (masked by default, reveal/copy anytime, per-key RPM), **status & request logs with 1-click memory trim**, **drop-in OpenAI TTS compatibility**, **multi-format audio encoding** (`mp3`, `wav`, `opus`, `ogg`, `flac`, `pcm`), **HTTP & bidirectional WebSocket streaming**, and Swagger UI (`/docs`):
 
 ```python
 import genie_tts as genie
 
-# Start server (or run `python -m genie_tts.Server`)
+# Start server + Web Gateway (or run `python -m genie_tts.Server`)
 genie.start_server(
     host="0.0.0.0",  # Host address
     port=8000,  # Port
@@ -263,24 +263,25 @@ genie.start_server(
 )
 ```
 
-### API Highlights
+### API & Web Gateway Highlights
 
 | Category | Endpoints | Description |
 | :--- | :--- | :--- |
+| **Built-in Web Gateway** | `GET /` · `/gateway/public/*` · `/gateway/admin/*` | Clean 4-tab self-hosted portal (**Synthesize**, **Models**, **API Keys**, **Status & Logs**), dark/light & ZH/EN toggle, SQLite persistence (`GenieData/gateway.db`), optional `GENIE_ADMIN_PASSWORD` protection with IP-rate-limited guest trial |
 | **OpenAI Compatible** | `POST /v1/audio/speech` · `GET /v1/models` | Drop-in compatible with OpenAI Python/JS SDKs, OpenWebUI, LobeChat, Dify, SillyTavern; supports `mp3`/`wav`/`opus`/`ogg`/`flac`/`pcm`, pitch-preserving WSOLA `speed`, `voice:preset` style shorthand, and `stream=true` |
-| **Rich & Streaming TTS** | `POST /v1/tts` · `GET /v1/tts` | Binary or JSON+Base64 output, `soxr` sample rate conversion, inter-sentence `pause_ms`, loudness normalization, and `<audio src="/v1/tts?voice=mika&text=...&format=mp3">` direct playback |
+| **Rich & Streaming TTS** | `POST /v1/tts` · `GET /v1/tts` | Binary or JSON+Base64 output, `soxr` sample rate conversion, inter-sentence `pause_ms`, loudness normalization, V4/V5 `sample_steps` & `cfg_rate`, and `<audio src="/v1/tts?voice=mika&text=...&format=mp3">` direct playback |
 | **Bidirectional WebSocket** | `WS /v1/tts/ws` | Real-time LLM-to-TTS streaming with automatic sentence-boundary flushing and binary audio frame delivery |
 | **Batch & Dialogue** | `POST /v1/tts/batch` | Multi-line or multi-voice dialogue synthesis with optional single-track merging and per-segment millisecond timestamps |
 | **Async Long-Text Jobs** | `POST /v1/tasks/tts` · `GET /v1/tasks/{id}` · `GET /v1/tasks/{id}/audio` | Non-blocking background synthesis (`202 Accepted`), progress polling, audio download, and cancellation |
 | **Voices & References** | `GET/POST/DELETE /v1/voices` · `/v1/voices/{id}/references[/upload]` | Discover/load/unload voices, upload reference audio via Base64 or `multipart/form-data`, and manage named emotion presets |
-| **Observability & Ops** | `GET /` · `GET /docs` · `GET /v1/status` · `GET /v1/metrics` · `POST /v1/system/trim` | Interactive HTML5 playground, Swagger/ReDoc docs, CPU/RSS memory telemetry, live RTF stats, and on-demand memory trim |
+| **Observability & Ops** | `GET /docs` · `GET /v1/status` · `GET /v1/metrics` · `POST /v1/system/trim` | Swagger/ReDoc docs, CPU/RSS memory telemetry, live RTF stats, and on-demand memory trim |
 
 ### OpenAI Python SDK Drop-in Example
 
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="not-needed")
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="sk-genie-YOUR_KEY")
 with client.audio.speech.with_streaming_response.create(
     model="genie-tts",
     voice="mika",  # or "mika:happy" for a named emotion preset
@@ -291,7 +292,7 @@ with client.audio.speech.with_streaming_response.create(
     response.stream_to_file("output.mp3")
 ```
 
-> Set `GENIE_API_KEY` (or comma-separated `GENIE_API_KEYS`) to enable optional authentication (`Authorization: Bearer`, `X-API-Key`, or `?api_key=`). All legacy endpoints (`/load_character`, `/set_reference_audio`, `/tts`, etc.) remain 100% backward compatible; see [API Server Tutorial](./Tutorial/English/API%20Server%20Tutorial.py).
+> Create API keys directly in the Web Gateway's **API Keys** tab or via `GENIE_API_KEY` / `GENIE_API_KEYS` (`Authorization: Bearer`, `X-API-Key`, or `?api_key=`). For public deployments, set `GENIE_ADMIN_PASSWORD` to lock management tabs behind a simple password while keeping the online trial & model catalog accessible to guests (with configurable IP rate limits & character caps). All legacy endpoints (`/load_character`, `/set_reference_audio`, `/tts`, etc.) remain 100% backward compatible.
 
 
 ---
@@ -361,6 +362,8 @@ curl -X POST http://127.0.0.1:8000/tts \
 | `GENIE_AUTO_DOWNLOAD` | `1` | Auto-download `GenieData` on first startup if empty |
 | `GENIE_DOWNLOAD_ROBERTA` / `GENIE_ROBERTA_VARIANT` / `GENIE_ROBERTA_PRECISION` | `1` / `fp16` / `int8` | Optional Chinese RoBERTa download toggle, variant (`fp16` = half disk), and runtime quantization (`int8` = ~4x less RAM) |
 | `GENIE_LANGS` *(build arg)* | `all` | Language G2P packs bundled in image (`all` or subset like `zh,en` for `:slim`, ~180MB smaller) |
+| `GENIE_ADMIN_PASSWORD` | *(empty = local open)* | Admin unlock password for Web Gateway management tabs (keys, model load/convert, logs); leave empty for local/LAN open access |
+| `GENIE_ALLOW_GUEST_PLAYGROUND` / `GENIE_GATEWAY_DB_PATH` | `1` / `GenieData/gateway.db` | Toggle guest online trial when `GENIE_ADMIN_PASSWORD` is set; SQLite path for keys, settings, and request logs |
 | `GENIE_T2S_PRECISION` | `int8` | T2S CPU optimization mode: `int8` (fused Transformer + `DynamicQuantizeMatMul`), `fp32` (lossless fused), or `raw` |
 | `GENIE_CFM_PRECISION` | `int8` | V4/V5 CFM DiT CPU optimization mode: `int8` (`DynamicQuantizeMatMul` + fused `MultiHeadAttention`) or `fp32` |
 | `GENIE_CFM_STEPS` / `GENIE_CFM_CFG_RATE` | *(per model)* | Global override for V4/V5 CFM ODE sampling steps (defaults: `v5turbo=4`, `v4=8`, `v5dev=32`) and CFG rate (`v5dev=1.30`, others `0.0`) |

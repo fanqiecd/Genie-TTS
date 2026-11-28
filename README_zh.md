@@ -242,14 +242,14 @@ python -m genie_tts.Converter --inspect ./model.pth
 
 ---
 
-## 🌐 启动 FastAPI 商业级语音服务
+## 🌐 内置 TTS Web 网关与 FastAPI 语音服务
 
-GENIE 内置开箱即用的 FastAPI TTS 服务，提供 **OpenAI 兼容接口**、**多格式音频编码**（`mp3`/`wav`/`opus`/`ogg`/`flac`/`pcm`）、**HTTP / WebSocket 双向流式合成**、**参考音频在线上传与多情感预设**、**多角色批量/对话合成**、**长文本异步任务队列** 以及 **内置 Web Playground**（`http://127.0.0.1:8000/`）与 Swagger 文档（`/docs`）：
+GENIE 内置开箱即用的**轻量自部署 TTS Web 网关**（`http://127.0.0.1:8000/`，零构建、零外部 CDN）与 FastAPI 语音服务，涵盖 **在线合成体验**、**可用模型广场与在线转换**、**SQLite 持久化 API 密钥管理**（默认打码、随时查看复制、按 Key 限流）、**运行状态监控与调用日志**，以及 **OpenAI 兼容接口**、**多格式音频编码**（`mp3`/`wav`/`opus`/`ogg`/`flac`/`pcm`）、**HTTP / WebSocket 双向流式合成** 与 Swagger 文档（`/docs`）：
 
 ```python
 import genie_tts as genie
 
-# 启动服务（也可直接运行 `python -m genie_tts.Server`）
+# 启动服务与内置 Web 网关（也可直接运行 `python -m genie_tts.Server`）
 genie.start_server(
     host="0.0.0.0",  # 主机地址
     port=8000,  # 端口
@@ -257,24 +257,25 @@ genie.start_server(
 )
 ```
 
-### 主要 API 一览
+### Web 网关与主要 API 一览
 
 | 类别 | 端点 | 说明 |
 | :--- | :--- | :--- |
+| **内置 Web 网关** | `GET /` · `/gateway/public/*` · `/gateway/admin/*` | 极简四标签工具界面（**在线合成 / 可用模型 / 密钥管理 / 状态与日志**），深浅主题与中英切换，内置 SQLite 落盘（`GenieData/gateway.db`），支持 `GENIE_ADMIN_PASSWORD` 口令解锁与访客 IP 限流试听 |
 | **OpenAI 兼容** | `POST /v1/audio/speech` · `GET /v1/models` | 直接兼容 OpenAI Python/JS SDK、OpenWebUI、LobeChat、Dify、SillyTavern 等，支持 `mp3`/`wav`/`opus`/`ogg`/`flac`/`pcm`、语速 `speed`（WSOLA 变调保持）、`voice:preset` 情感切换与 `stream=true` |
-| **标准/流式合成** | `POST /v1/tts` · `GET /v1/tts` | 支持二进制流或 JSON+Base64 返回、采样率重采样、句间停顿 `pause_ms`、响度归一化，以及浏览器 `<audio src="/v1/tts?voice=mika&text=...&format=mp3">` 直连 |
+| **标准/流式合成** | `POST /v1/tts` · `GET /v1/tts` | 支持二进制流或 JSON+Base64 返回、采样率重采样、句间停顿 `pause_ms`、响度归一化、V4/V5 `sample_steps` 与 `cfg_rate`，以及浏览器 `<audio src="/v1/tts?voice=mika&text=...&format=mp3">` 直连 |
 | **实时 WebSocket** | `WS /v1/tts/ws` | 面向 LLM 语音对话代理的双向流式输入输出（自动按句切分并实时回传音频帧） |
 | **批量/多角色对话** | `POST /v1/tts/batch` | 批量合成或跨角色拼接单轨音频，支持返回逐句毫秒级时间戳 |
 | **长文本异步任务** | `POST /v1/tasks/tts` · `GET /v1/tasks/{id}` · `GET /v1/tasks/{id}/audio` | 提交长文本后台合成（`202 Accepted`）、轮询进度、下载成品音频或取消任务 |
 | **音色与参考音频** | `GET/POST/DELETE /v1/voices` · `/v1/voices/{id}/references[/upload]` | 查询/加载/卸载音色，支持 Base64 或 `multipart/form-data` 在线上传参考音频并管理多情感预设 |
-| **可观测性与运维** | `GET /` · `GET /docs` · `GET /v1/status` · `GET /v1/metrics` · `POST /v1/system/trim` | 内置零依赖 Web 试听台、Swagger 文档、CPU/RSS 内存监控、平均 RTF 指标与手动释放内存接口 |
+| **可观测性与运维** | `GET /docs` · `GET /v1/status` · `GET /v1/metrics` · `POST /v1/system/trim` | Swagger 文档、CPU/RSS 内存监控、平均 RTF 指标与手动释放内存接口 |
 
 ### OpenAI SDK 零改动接入示例
 
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="your-key-or-empty")
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="sk-genie-YOUR_KEY")
 with client.audio.speech.with_streaming_response.create(
     model="genie-tts",
     voice="mika",  # 或 "mika:happy" 指定情感预设
@@ -285,7 +286,7 @@ with client.audio.speech.with_streaming_response.create(
     response.stream_to_file("output.mp3")
 ```
 
-> 可通过环境变量 `GENIE_API_KEY`（或逗号分隔的 `GENIE_API_KEYS`）开启鉴权（支持 `Authorization: Bearer`、`X-API-Key` 或 `?api_key=`）。原有 `/load_character`、`/set_reference_audio`、`/tts` 等旧版端点全部保留兼容，详情亦可参阅 [API 服务教程](./Tutorial/English/API%20Server%20Tutorial.py)。
+> 可在 Web 网关「密钥管理」页直接创建密钥，或通过环境变量 `GENIE_API_KEY` / `GENIE_API_KEYS` 开启鉴权（支持 `Authorization: Bearer`、`X-API-Key` 或 `?api_key=`）。公网部署建议设置 `GENIE_ADMIN_PASSWORD` 锁定管理页，同时访客仍可通过受 IP 限流与字数限制的通道在线试听。原有 `/load_character`、`/set_reference_audio`、`/tts` 等旧版端点全部保留兼容。
 
 
 ---
@@ -355,6 +356,8 @@ curl -X POST http://127.0.0.1:8000/tts \
 | `GENIE_AUTO_DOWNLOAD` | `1` | 挂载目录为空时自动下载 `GenieData` |
 | `GENIE_DOWNLOAD_ROBERTA` / `GENIE_ROBERTA_VARIANT` / `GENIE_ROBERTA_PRECISION` | `1` / `fp16` / `int8` | 中文 RoBERTa 开关、下载精度（`fp16` 省一半磁盘）与运行量化精度（`int8` 省约 4x 内存）；低配可设 `GENIE_DOWNLOAD_ROBERTA=0` |
 | `GENIE_LANGS` *(构建参数)* | `all` | 镜像内打包语种：`all` 或子集如 `zh,en`（`:slim` 镜像默认值，约小 180MB） |
+| `GENIE_ADMIN_PASSWORD` | *(空 = 本地开放)* | Web 网关管理口令（设置后锁定密钥管理、模型加载/转换与日志页；本地或内网自用可留空） |
+| `GENIE_ALLOW_GUEST_PLAYGROUND` / `GENIE_GATEWAY_DB_PATH` | `1` / `GenieData/gateway.db` | 开启管理口令后是否允许访客免密在线试听；SQLite 密钥与日志落盘路径 |
 | `GENIE_T2S_PRECISION` | `int8` | T2S CPU 优化模式：`int8`（默认，融合 Transformer + `DynamicQuantizeMatMul`）、`fp32`（无损融合）或 `raw` |
 | `GENIE_CFM_PRECISION` | `int8` | V4/V5 CFM DiT CPU 优化模式：`int8`（默认，`DynamicQuantizeMatMul` + 融合 `MultiHeadAttention`）或 `fp32` |
 | `GENIE_CFM_STEPS` / `GENIE_CFM_CFG_RATE` | *(按模型默认)* | 全局覆写 V4/V5 CFM 采样步数（默认 `v5turbo=4`、`v4=8`、`v5dev=32`）与 CFG 引导强度（`v5dev=1.30`，其余 `0.0`） |
